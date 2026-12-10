@@ -240,9 +240,20 @@ impl Graphql for Client {
     }
 }
 
-fn in_search_results(error: &Value) -> bool {
-    error["path"].get(0).and_then(Value::as_str) == Some("search")
-        && error["type"].as_str() != Some("RATE_LIMITED")
+/// Whether `error` only withheld one search result: its path is exactly
+/// `search.nodes[i]` and that node came back null.
+fn hides_one_result(error: &Value, data: &Value) -> bool {
+    let path = error["path"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    match path {
+        [search, nodes, Value::Number(i)] if search == "search" && nodes == "nodes" => i
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .is_some_and(|i| data["search"]["nodes"].get(i).is_some_and(Value::is_null)),
+        _ => false,
+    }
 }
 
 /// Turns an HTTP response into the `data` object or an error.
@@ -274,14 +285,14 @@ pub fn data_from_response(
         return Err(GithubError::Api(format!("HTTP {status}: {message}")));
     }
     let mut v = parsed.map_err(|e| GithubError::Decode(e.to_string()))?;
-    let has_data = v.get("data").is_some_and(|d| !d.is_null());
+    let data = &v["data"];
     if let Some(errors) = v
         .get("errors")
         .and_then(Value::as_array)
         .filter(|e| !e.is_empty())
-        // Errors about single search results (a PR in an org whose SSO the
-        // token isn't authorized for) null that result and leave the rest.
-        .filter(|e| !(has_data && e.iter().all(in_search_results)))
+        // Errors that only withheld single search results (PRs in an org whose
+        // SSO the token isn't authorized for) leave the rest usable.
+        .filter(|e| !e.iter().all(|e| hides_one_result(e, data)))
     {
         if errors
             .iter()
@@ -436,6 +447,22 @@ mod tests {
             "errors":[{"type":"FORBIDDEN","path":["search","nodes",1],"message":"SAML"}]}"#;
         let d = data_from_body(200, &RateHeaders::default(), body).unwrap();
         assert_eq!(d["search"]["nodes"][0]["id"], "a");
+    }
+
+    #[test]
+    fn a_failed_search_keeps_githubs_message() {
+        let body = r#"{"data":{"rateLimit":{"remaining":1,"resetAt":"2030-01-01T00:00:00Z"},"search":null},
+            "errors":[{"path":["search"],"message":"Something went wrong: timeout"}]}"#;
+        let e = data_from_body(200, &RateHeaders::default(), body).unwrap_err();
+        assert!(matches!(e, GithubError::Api(m) if m.contains("timeout")));
+    }
+
+    #[test]
+    fn an_error_inside_a_returned_pr_is_not_called_hidden() {
+        let body = r#"{"data":{"search":{"nodes":[{"id":"a","reviewThreads":null}]}},
+            "errors":[{"path":["search","nodes",0,"reviewThreads"],"message":"boom"}]}"#;
+        let e = data_from_body(200, &RateHeaders::default(), body).unwrap_err();
+        assert!(matches!(e, GithubError::Api(m) if m == "boom"));
     }
 
     #[test]
