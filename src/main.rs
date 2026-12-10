@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
+use color_eyre::Result;
 use prstat::config::Config;
 use std::path::PathBuf;
-use std::process::ExitCode;
 
 /// A board of your open pull requests, sorted by what each needs next.
 #[derive(Parser)]
@@ -24,15 +24,13 @@ enum Command {
     },
 }
 
-fn main() -> ExitCode {
+fn main() -> Result<()> {
+    color_eyre::config::HookBuilder::default()
+        .display_location_section(false)
+        .display_env_section(false)
+        .install()?;
     let cli = Cli::parse();
-    let _cfg = match Config::load(cli.config.as_deref()) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("prstat: {e}");
-            return ExitCode::from(2);
-        }
-    };
+    let _cfg = Config::load(cli.config.as_deref())?;
     let _ = cli.command;
-    ExitCode::SUCCESS
+    Ok(())
 }
