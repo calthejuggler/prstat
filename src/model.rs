@@ -1,0 +1,120 @@
+//! Plain data for one fetched pull request. No behaviour lives here.
+
+use chrono::{DateTime, Utc};
+
+/// Who wrote something. `is_bot_account` is GitHub's own notion (GraphQL
+/// `__typename == "Bot"`), separate from the configured bot reviewer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Actor {
+    pub login: String,
+    pub is_bot_account: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewState {
+    Approved,
+    ChangesRequested,
+    Commented,
+    Dismissed,
+    Pending,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Review {
+    pub author: Option<Actor>,
+    pub state: ReviewState,
+    pub submitted_at: Option<DateTime<Utc>>,
+}
+
+/// A review thread. `author` is the author of its first comment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Thread {
+    pub is_resolved: bool,
+    pub is_outdated: bool,
+    pub author: Option<Actor>,
+}
+
+/// A top-level PR conversation comment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Comment {
+    pub author: Option<Actor>,
+    pub body: String,
+    pub url: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PullRequest {
+    /// GraphQL node id.
+    pub id: String,
+    /// `owner/name`.
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    /// Author login.
+    pub author: String,
+    pub is_draft: bool,
+    /// Full head commit sha.
+    pub head_oid: String,
+    pub updated_at: DateTime<Utc>,
+    /// Requested user and bot logins. Team requests are omitted.
+    pub requested_reviewers: Vec<String>,
+    pub reviews: Vec<Review>,
+    pub threads: Vec<Thread>,
+    pub comments: Vec<Comment>,
+}
+
+#[cfg(test)]
+pub mod testutil {
+    use super::*;
+    use chrono::TimeZone;
+
+    pub fn at(minute: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 1, 0, minute, 0).unwrap()
+    }
+
+    pub fn actor(login: &str) -> Actor {
+        Actor {
+            login: login.into(),
+            is_bot_account: false,
+        }
+    }
+
+    pub fn pr() -> PullRequest {
+        PullRequest {
+            id: "PR_1".into(),
+            repo: "o/r".into(),
+            number: 1,
+            title: "A change".into(),
+            url: "https://github.com/o/r/pull/1".into(),
+            author: "me".into(),
+            is_draft: false,
+            head_oid: "61e06b0dc672aaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            updated_at: at(0),
+            requested_reviewers: vec![],
+            reviews: vec![],
+            threads: vec![],
+            comments: vec![],
+        }
+    }
+
+    pub fn comment(login: &str, body: &str, id: u64, minute: u32) -> Comment {
+        Comment {
+            author: Some(actor(login)),
+            body: body.into(),
+            url: format!("https://github.com/o/r/pull/1#issuecomment-{id}"),
+            created_at: at(minute),
+        }
+    }
+
+    pub fn bot() -> crate::config::BotConfig {
+        crate::config::BotConfig {
+            login: "review-bot".into(),
+            name: "review-bot".into(),
+            status_marker: Some("<!-- review-bot:review-status -->".into()),
+            status_submitted: Some("Review submitted".into()),
+            question_marker: Some("<!-- review-bot:question".into()),
+        }
+    }
+}
