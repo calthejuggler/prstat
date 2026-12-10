@@ -1,3 +1,4 @@
 pub mod bot;
+pub mod classify;
 pub mod config;
 pub mod model;

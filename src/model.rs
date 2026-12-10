@@ -117,4 +117,33 @@ pub mod testutil {
             question_marker: Some("<!-- review-bot:question".into()),
         }
     }
+
+    pub fn review(login: &str, state: ReviewState, minute: u32) -> Review {
+        Review {
+            author: Some(actor(login)),
+            state,
+            submitted_at: Some(at(minute)),
+        }
+    }
+
+    pub fn thread(login: Option<&str>, resolved: bool, outdated: bool) -> Thread {
+        Thread {
+            is_resolved: resolved,
+            is_outdated: outdated,
+            author: login.map(actor),
+        }
+    }
+
+    pub fn cfg() -> crate::config::Config {
+        crate::config::Config {
+            repos: vec![crate::config::RepoSpec::Repo {
+                owner: "o".into(),
+                name: "r".into(),
+            }],
+            refresh_seconds: 60,
+            api_url: crate::config::DEFAULT_API_URL.into(),
+            bot: Some(bot()),
+            ignore_reviewers: vec!["coderabbitai".into()],
+        }
+    }
 }

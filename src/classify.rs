@@ -1,0 +1,576 @@
+//! Which column a pull request belongs in, and why. Pure: no I/O.
+//!
+//! The rules are the six-row table in the design doc, evaluated top to
+//! bottom; the first match wins.
+
+use crate::bot;
+use crate::config::Config;
+use crate::model::{Actor, PullRequest, Review, ReviewState};
+use std::collections::BTreeMap;
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Column {
+    SelfReview,
+    WaitingForBot,
+    FixComments,
+    Lfr,
+    ReadyToMerge,
+}
+
+impl Column {
+    pub const ALL: [Column; 5] = [
+        Column::SelfReview,
+        Column::WaitingForBot,
+        Column::FixComments,
+        Column::Lfr,
+        Column::ReadyToMerge,
+    ];
+
+    /// Stable machine name, used in JSON output.
+    pub fn key(self) -> &'static str {
+        match self {
+            Column::SelfReview => "self_review",
+            Column::WaitingForBot => "waiting_for_bot",
+            Column::FixComments => "fix_comments",
+            Column::Lfr => "lfr",
+            Column::ReadyToMerge => "ready_to_merge",
+        }
+    }
+
+    pub fn title(self, bot_name: Option<&str>) -> String {
+        match self {
+            Column::SelfReview => "Self-review".into(),
+            Column::WaitingForBot => format!("Waiting for {}", bot_name.unwrap_or("bot")),
+            Column::FixComments => "Fix comments".into(),
+            Column::Lfr => "LFR".into(),
+            Column::ReadyToMerge => "Ready to merge".into(),
+        }
+    }
+}
+
+/// One fact explaining a card's column. Declaration order is display order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reason {
+    Draft,
+    BotNotRequested,
+    OpenThreads(usize),
+    OpenQuestions(usize),
+    ChangesRequestedBy(String),
+    BotRequested,
+    /// The bot's status headline; empty means no status comment yet.
+    BotStatus(String),
+    BotChangesRequested,
+    BotNotApproved,
+    ApprovedBy(String),
+}
+
+fn plural(n: usize, word: &str) -> String {
+    if n == 1 {
+        format!("1 {word}")
+    } else {
+        format!("{n} {word}s")
+    }
+}
+
+impl fmt::Display for Reason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Reason::Draft => f.write_str("draft"),
+            Reason::BotNotRequested => f.write_str("bot not requested"),
+            Reason::OpenThreads(n) => f.write_str(&plural(*n, "thread")),
+            Reason::OpenQuestions(n) => f.write_str(&plural(*n, "question")),
+            Reason::ChangesRequestedBy(l) => write!(f, "✗ {l}"),
+            Reason::BotRequested => f.write_str("requested"),
+            Reason::BotStatus(h) if h.is_empty() => f.write_str("reviewing"),
+            Reason::BotStatus(h) => f.write_str(h),
+            Reason::BotChangesRequested => f.write_str("bot requested changes"),
+            Reason::BotNotApproved => f.write_str("bot has not approved"),
+            Reason::ApprovedBy(l) => write!(f, "✓ {l}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Classification {
+    pub column: Column,
+    pub reasons: Vec<Reason>,
+    pub open_questions: usize,
+    /// The bot's last review covered an older head commit.
+    pub stale_review: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Verdict {
+    Approved,
+    ChangesRequested,
+}
+
+/// Each reviewer's latest approve / request-changes review. Commented,
+/// dismissed and pending reviews never count.
+fn verdicts<'a>(reviews: impl Iterator<Item = &'a Review>) -> BTreeMap<String, Verdict> {
+    let mut latest: BTreeMap<String, (&Review, Verdict)> = BTreeMap::new();
+    for r in reviews {
+        let v = match r.state {
+            ReviewState::Approved => Verdict::Approved,
+            ReviewState::ChangesRequested => Verdict::ChangesRequested,
+            _ => continue,
+        };
+        let Some(a) = &r.author else { continue };
+        let newer = latest
+            .get(&a.login)
+            .is_none_or(|(prev, _)| r.submitted_at >= prev.submitted_at);
+        if newer {
+            latest.insert(a.login.clone(), (r, v));
+        }
+    }
+    latest.into_iter().map(|(k, (_, v))| (k, v)).collect()
+}
+
+pub fn classify(pr: &PullRequest, cfg: &Config) -> Classification {
+    let bot_cfg = cfg.bot.as_ref();
+    let is_bot = |login: &str| bot_cfg.is_some_and(|b| b.login.eq_ignore_ascii_case(login));
+    let is_human = |a: &Actor| {
+        !a.login.eq_ignore_ascii_case(&pr.author)
+            && !is_bot(&a.login)
+            && !a.is_bot_account
+            && !cfg
+                .ignore_reviewers
+                .iter()
+                .any(|i| i.eq_ignore_ascii_case(&a.login))
+    };
+    let requested = |login: &str| {
+        pr.requested_reviewers
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(login))
+    };
+
+    // Facts.
+    let open_threads = pr
+        .threads
+        .iter()
+        .filter(|t| !t.is_resolved)
+        .filter(|t| {
+            t.author
+                .as_ref()
+                .is_none_or(|a| is_bot(&a.login) || is_human(a))
+        })
+        .count();
+    let open_questions = bot_cfg.map_or(0, |b| bot::open_questions(pr, b));
+    let status = bot_cfg.and_then(|b| bot::status(pr, b));
+    let human = verdicts(
+        pr.reviews
+            .iter()
+            .filter(|r| r.author.as_ref().is_some_and(is_human)),
+    );
+    let bot_verdict = verdicts(
+        pr.reviews
+            .iter()
+            .filter(|r| r.author.as_ref().is_some_and(|a| is_bot(&a.login))),
+    )
+    .into_values()
+    .next();
+    let approvers: Vec<String> = human
+        .iter()
+        .filter(|(_, v)| **v == Verdict::Approved)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let blocking_humans: Vec<String> = human
+        .iter()
+        .filter(|(k, v)| **v == Verdict::ChangesRequested && !requested(k))
+        .map(|(k, _)| k.clone())
+        .collect();
+    let human_approved = !approvers.is_empty() && human.values().all(|v| *v == Verdict::Approved);
+    let bot_requested = bot_cfg.is_some_and(|b| requested(&b.login));
+    let bot_engaged = bot_requested
+        || status.is_some()
+        || pr
+            .reviews
+            .iter()
+            .any(|r| r.author.as_ref().is_some_and(|a| is_bot(&a.login)));
+    let bot_busy =
+        bot_cfg.is_some() && (bot_requested || status.as_ref().is_none_or(|s| !s.submitted));
+    let stale_review = status
+        .as_ref()
+        .and_then(|s| s.head.as_deref())
+        .is_some_and(|h| !pr.head_oid.starts_with(h));
+
+    let approved_by = |with_bot: bool| {
+        let mut v = Vec::new();
+        if with_bot && let Some(b) = bot_cfg {
+            v.push(Reason::ApprovedBy(b.name.clone()));
+        }
+        v.extend(approvers.iter().cloned().map(Reason::ApprovedBy));
+        v
+    };
+
+    let mut reasons = Vec::new();
+    let column = if pr.is_draft || (bot_cfg.is_some() && !bot_engaged) {
+        // Rule 1.
+        if pr.is_draft {
+            reasons.push(Reason::Draft);
+        }
+        if bot_cfg.is_some() && !bot_engaged {
+            reasons.push(Reason::BotNotRequested);
+        }
+        Column::SelfReview
+    } else if open_threads > 0 || open_questions > 0 || !blocking_humans.is_empty() {
+        // Rule 2.
+        if open_threads > 0 {
+            reasons.push(Reason::OpenThreads(open_threads));
+        }
+        if open_questions > 0 {
+            reasons.push(Reason::OpenQuestions(open_questions));
+        }
+        reasons.extend(blocking_humans.into_iter().map(Reason::ChangesRequestedBy));
+        if !bot_busy && bot_verdict == Some(Verdict::ChangesRequested) {
+            reasons.push(Reason::BotChangesRequested);
+        }
+        reasons.extend(approved_by(false));
+        Column::FixComments
+    } else if bot_busy {
+        // Rule 3.
+        if bot_requested {
+            reasons.push(Reason::BotRequested);
+        }
+        match &status {
+            Some(s) if !s.submitted => reasons.push(Reason::BotStatus(s.headline.clone())),
+            None if !bot_requested => reasons.push(Reason::BotStatus(String::new())),
+            _ => {}
+        }
+        reasons.extend(approved_by(false));
+        Column::WaitingForBot
+    } else if bot_cfg.is_some() && bot_verdict != Some(Verdict::Approved) {
+        // Rule 4.
+        reasons.push(if bot_verdict == Some(Verdict::ChangesRequested) {
+            Reason::BotChangesRequested
+        } else {
+            Reason::BotNotApproved
+        });
+        reasons.extend(approved_by(false));
+        Column::FixComments
+    } else if !human_approved {
+        // Rule 5.
+        reasons.extend(approved_by(true));
+        Column::Lfr
+    } else {
+        // Rule 6.
+        reasons.extend(approved_by(true));
+        Column::ReadyToMerge
+    };
+
+    Classification {
+        column,
+        reasons,
+        open_questions,
+        stale_review,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::testutil::*;
+    use crate::model::{Actor, ReviewState::*};
+
+    const BOT: &str = "review-bot";
+    const SUBMITTED: &str = "<!-- review-bot:review-status -->\n**Review submitted**\n\nThe automated review has been submitted.\n\nHead: `61e06b0dc672` | Updated: 2026-12-09 15:55 UTC";
+    const REVIEWING: &str = "<!-- review-bot:review-status -->\n**Review in progress**";
+    const Q: &str = "<!-- review-bot:question id=abc data=xyz -->\n\n**Question Q1 — Can it stay?**";
+
+    fn col(p: &PullRequest) -> Column {
+        classify(p, &cfg()).column
+    }
+
+    fn submitted(p: &mut PullRequest) {
+        p.comments.push(comment(BOT, SUBMITTED, 1, 0));
+    }
+
+    /// Bot approved, review complete, nothing open, no humans.
+    fn lfr_pr() -> PullRequest {
+        let mut p = pr();
+        p.reviews.push(review(BOT, Approved, 10));
+        submitted(&mut p);
+        p
+    }
+
+    fn no_bot() -> Config {
+        let mut c = cfg();
+        c.bot = None;
+        c
+    }
+
+    #[test]
+    fn draft() {
+        let mut p = lfr_pr();
+        p.is_draft = true;
+        let c = classify(&p, &cfg());
+        assert_eq!(c.column, Column::SelfReview);
+        assert_eq!(c.reasons, vec![Reason::Draft]);
+    }
+
+    #[test]
+    fn bot_never_engaged() {
+        let c = classify(&pr(), &cfg());
+        assert_eq!(c.column, Column::SelfReview);
+        assert_eq!(c.reasons, vec![Reason::BotNotRequested]);
+    }
+
+    #[test]
+    fn bot_requested_no_status() {
+        let mut p = pr();
+        p.requested_reviewers.push(BOT.into());
+        assert_eq!(col(&p), Column::WaitingForBot);
+    }
+
+    #[test]
+    fn bot_reviewing() {
+        let mut p = pr();
+        p.comments.push(comment(BOT, REVIEWING, 1, 0));
+        p.reviews.push(review(BOT, Commented, 1));
+        let c = classify(&p, &cfg());
+        assert_eq!(c.column, Column::WaitingForBot);
+        assert!(
+            c.reasons
+                .contains(&Reason::BotStatus("Review in progress".into()))
+        );
+    }
+
+    #[test]
+    fn real_6134() {
+        let mut p = pr();
+        p.reviews.push(review(BOT, Dismissed, 1));
+        p.reviews.push(review(BOT, Dismissed, 2));
+        p.reviews.push(review(BOT, ChangesRequested, 9));
+        p.reviews.push(review("sam", ChangesRequested, 5));
+        p.reviews.push(review("sam", Approved, 8));
+        p.threads.push(thread(Some(BOT), false, true));
+        p.threads.push(thread(Some("sam"), false, false));
+        submitted(&mut p);
+        let c = classify(&p, &cfg());
+        assert_eq!(c.column, Column::FixComments);
+        assert!(c.reasons.contains(&Reason::OpenThreads(2)));
+    }
+
+    #[test]
+    fn open_question() {
+        let mut p = pr();
+        p.reviews.push(review(BOT, Commented, 3));
+        submitted(&mut p);
+        p.comments.push(comment(BOT, Q, 50, 2));
+        let c = classify(&p, &cfg());
+        assert_eq!(c.column, Column::FixComments);
+        assert_eq!(c.open_questions, 1);
+    }
+
+    #[test]
+    fn answered_question_bot_not_approved() {
+        let mut p = pr();
+        p.reviews.push(review(BOT, Commented, 3));
+        submitted(&mut p);
+        p.comments.push(comment(BOT, Q, 50, 2));
+        p.comments.push(comment(
+            "me",
+            "Q1 (https://github.com/o/r/pull/1#issuecomment-50): no",
+            51,
+            4,
+        ));
+        let c = classify(&p, &cfg());
+        assert_eq!(c.column, Column::FixComments);
+        assert_eq!(c.reasons, vec![Reason::BotNotApproved]);
+        assert_eq!(c.open_questions, 0);
+    }
+
+    #[test]
+    fn stale_changes_requested_while_rerequested() {
+        let mut p = pr();
+        p.reviews.push(review(BOT, ChangesRequested, 3));
+        submitted(&mut p);
+        p.requested_reviewers.push(BOT.into());
+        assert_eq!(col(&p), Column::WaitingForBot);
+    }
+
+    #[test]
+    fn bot_changes_requested_done() {
+        let mut p = pr();
+        p.reviews.push(review(BOT, ChangesRequested, 3));
+        submitted(&mut p);
+        let c = classify(&p, &cfg());
+        assert_eq!(c.column, Column::FixComments);
+        assert_eq!(c.reasons, vec![Reason::BotChangesRequested]);
+    }
+
+    #[test]
+    fn open_thread_beats_waiting() {
+        let mut p = pr();
+        p.comments.push(comment(BOT, REVIEWING, 1, 0));
+        p.threads.push(thread(Some(BOT), false, false));
+        assert_eq!(col(&p), Column::FixComments);
+    }
+
+    #[test]
+    fn comment_reviews_do_not_supersede() {
+        let mut p = pr();
+        p.reviews.push(review(BOT, Approved, 1));
+        p.reviews.push(review(BOT, Commented, 2));
+        p.reviews.push(review("sam", Approved, 3));
+        p.reviews.push(review("sam", Commented, 4));
+        submitted(&mut p);
+        assert_eq!(col(&p), Column::ReadyToMerge);
+    }
+
+    #[test]
+    fn human_changes_requested() {
+        let mut p = lfr_pr();
+        p.reviews.push(review("sam", ChangesRequested, 11));
+        let c = classify(&p, &cfg());
+        assert_eq!(c.column, Column::FixComments);
+        assert!(
+            c.reasons
+                .contains(&Reason::ChangesRequestedBy("sam".into()))
+        );
+    }
+
+    #[test]
+    fn human_rerequested() {
+        let mut p = lfr_pr();
+        p.reviews.push(review("sam", ChangesRequested, 11));
+        p.requested_reviewers.push("sam".into());
+        assert_eq!(col(&p), Column::Lfr);
+    }
+
+    #[test]
+    fn lfr() {
+        let c = classify(&lfr_pr(), &cfg());
+        assert_eq!(c.column, Column::Lfr);
+        assert_eq!(c.reasons, vec![Reason::ApprovedBy("review-bot".into())]);
+    }
+
+    #[test]
+    fn ready_to_merge_lists_approvers() {
+        let mut p = lfr_pr();
+        p.reviews.push(review("sam", Approved, 11));
+        let c = classify(&p, &cfg());
+        assert_eq!(c.column, Column::ReadyToMerge);
+        assert_eq!(
+            c.reasons,
+            vec![
+                Reason::ApprovedBy("review-bot".into()),
+                Reason::ApprovedBy("sam".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn ignored_bot_thread() {
+        let mut p = lfr_pr();
+        p.threads.push(thread(Some("coderabbitai"), false, false));
+        p.threads.push(crate::model::Thread {
+            is_resolved: false,
+            is_outdated: false,
+            author: Some(Actor {
+                login: "some-app".into(),
+                is_bot_account: true,
+            }),
+        });
+        assert_eq!(col(&p), Column::Lfr);
+    }
+
+    #[test]
+    fn ignored_reviewer_approval_does_not_count() {
+        let mut p = lfr_pr();
+        p.reviews.push(review("CodeRabbitAI", Approved, 11));
+        assert_eq!(col(&p), Column::Lfr);
+    }
+
+    #[test]
+    fn ghost_thread_counts() {
+        let mut p = lfr_pr();
+        p.threads.push(thread(None, false, false));
+        assert_eq!(col(&p), Column::FixComments);
+    }
+
+    #[test]
+    fn resolved_threads_do_not_count() {
+        let mut p = lfr_pr();
+        p.threads.push(thread(Some("sam"), true, false));
+        assert_eq!(col(&p), Column::Lfr);
+    }
+
+    #[test]
+    fn own_review_ignored() {
+        let mut p = lfr_pr();
+        p.reviews.push(review("me", Approved, 11));
+        assert_eq!(col(&p), Column::Lfr);
+    }
+
+    #[test]
+    fn one_approves_one_blocks() {
+        let mut p = lfr_pr();
+        p.reviews.push(review("sam", Approved, 11));
+        p.reviews.push(review("ana", ChangesRequested, 12));
+        p.requested_reviewers.push("ana".into());
+        assert_eq!(col(&p), Column::Lfr);
+    }
+
+    #[test]
+    fn stale_badge() {
+        let mut p = lfr_pr();
+        p.head_oid = "ffffffffffffffffffffffffffffffffffffffff".into();
+        let c = classify(&p, &cfg());
+        assert!(c.stale_review);
+        assert_eq!(c.column, Column::Lfr);
+        assert!(!classify(&lfr_pr(), &cfg()).stale_review);
+    }
+
+    #[test]
+    fn no_bot_draft() {
+        let mut p = pr();
+        p.is_draft = true;
+        assert_eq!(classify(&p, &no_bot()).column, Column::SelfReview);
+    }
+
+    #[test]
+    fn no_bot_lfr() {
+        assert_eq!(classify(&pr(), &no_bot()).column, Column::Lfr);
+    }
+
+    #[test]
+    fn no_bot_ready() {
+        let mut p = pr();
+        p.reviews.push(review("sam", Approved, 1));
+        assert_eq!(classify(&p, &no_bot()).column, Column::ReadyToMerge);
+    }
+
+    #[test]
+    fn no_bot_fix() {
+        let mut p = pr();
+        p.threads.push(thread(Some("sam"), false, false));
+        assert_eq!(classify(&p, &no_bot()).column, Column::FixComments);
+    }
+
+    #[test]
+    fn column_titles() {
+        assert_eq!(
+            Column::WaitingForBot.title(Some("review-bot")),
+            "Waiting for review-bot"
+        );
+        assert_eq!(Column::WaitingForBot.title(None), "Waiting for bot");
+        assert_eq!(Column::Lfr.title(None), "LFR");
+        assert_eq!(Column::Lfr.key(), "lfr");
+        assert_eq!(Column::ALL.len(), 5);
+    }
+
+    #[test]
+    fn reason_display() {
+        assert_eq!(Reason::OpenThreads(1).to_string(), "1 thread");
+        assert_eq!(Reason::OpenThreads(2).to_string(), "2 threads");
+        assert_eq!(Reason::OpenQuestions(1).to_string(), "1 question");
+        assert_eq!(Reason::ApprovedBy("sam".into()).to_string(), "✓ sam");
+        assert_eq!(
+            Reason::ChangesRequestedBy("ana".into()).to_string(),
+            "✗ ana"
+        );
+        assert_eq!(Reason::BotStatus(String::new()).to_string(), "reviewing");
+    }
+}
