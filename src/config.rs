@@ -6,6 +6,9 @@ use serde::Deserialize;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Lower bound on automatic refresh, to stay clear of GitHub's secondary rate limits.
+pub const MIN_REFRESH_SECONDS: u64 = 15;
+
 pub const DEFAULT_API_URL: &str = "https://api.github.com/graphql";
 
 /// Printed alongside config errors so a first-time user has something to copy.
@@ -129,8 +132,10 @@ impl Config {
             .map(|r| parse_repo(r))
             .collect::<Result<Vec<_>, _>>()?;
         let refresh_seconds = raw.refresh_seconds.unwrap_or(60);
-        if refresh_seconds == 0 {
-            return Err("`refresh_seconds` must be at least 1".into());
+        if refresh_seconds < MIN_REFRESH_SECONDS {
+            return Err(format!(
+                "`refresh_seconds` must be at least {MIN_REFRESH_SECONDS}, to stay clear of GitHub's rate limits"
+            ));
         }
         let bot = raw.bot.map(|b| BotConfig {
             name: b.name.unwrap_or_else(|| b.login.clone()),
@@ -275,8 +280,15 @@ ignore = ["coderabbitai"]
     }
 
     #[test]
-    fn rejects_zero_refresh() {
+    fn rejects_refresh_below_15() {
         assert!(Config::from_toml("repos=[\"a/b\"]\nrefresh_seconds=0").is_err());
+        assert!(Config::from_toml("repos=[\"a/b\"]\nrefresh_seconds=14").is_err());
+        assert_eq!(
+            Config::from_toml("repos=[\"a/b\"]\nrefresh_seconds=15")
+                .unwrap()
+                .refresh_seconds,
+            15
+        );
     }
 
     #[test]

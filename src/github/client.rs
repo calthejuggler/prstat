@@ -1,5 +1,6 @@
 //! The GraphQL transport and token lookup.
 
+use chrono::{DateTime, Local, TimeDelta, Utc};
 use serde_json::{Value, json};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -12,12 +13,40 @@ pub enum GithubError {
     NoToken,
     #[error("GitHub rejected the token (HTTP 401)")]
     Unauthorized,
+    #[error("rate limited by GitHub{}", until_text(.until))]
+    RateLimited { until: Option<DateTime<Utc>> },
     #[error("network error: {0}")]
     Network(String),
     #[error("GitHub API error: {0}")]
     Api(String),
     #[error("unexpected response: {0}")]
     Decode(String),
+}
+
+fn until_text(until: &Option<DateTime<Utc>>) -> String {
+    until
+        .map(|t| format!(" until {}", t.with_timezone(&Local).format("%H:%M")))
+        .unwrap_or_default()
+}
+
+/// The rate-limit headers GitHub sends, already parsed.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RateHeaders {
+    /// `retry-after`, in seconds.
+    pub retry_after: Option<u64>,
+    /// `x-ratelimit-remaining`.
+    pub remaining: Option<u64>,
+    /// `x-ratelimit-reset`, unix seconds.
+    pub reset: Option<i64>,
+}
+
+impl RateHeaders {
+    fn until(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.retry_after
+            .and_then(|s| i64::try_from(s).ok())
+            .map(|s| now + TimeDelta::seconds(s))
+            .or_else(|| self.reset.and_then(|r| DateTime::from_timestamp(r, 0)))
+    }
 }
 
 /// The first non-empty token from `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth token`.
@@ -97,16 +126,41 @@ impl Graphql for Client {
             .send_json(json!({ "query": query, "variables": variables }))
             .map_err(|e| GithubError::Network(e.to_string()))?;
         let status = resp.status().as_u16();
+        let header = |name: &str| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse().ok())
+        };
+        let headers = RateHeaders {
+            retry_after: header("retry-after"),
+            remaining: header("x-ratelimit-remaining"),
+            reset: header("x-ratelimit-reset").and_then(|v: u64| i64::try_from(v).ok()),
+        };
         let body = resp
             .body_mut()
             .read_to_string()
             .map_err(|e| GithubError::Network(e.to_string()))?;
-        data_from_body(status, &body)
+        data_from_response(status, &headers, &body, Utc::now())
     }
 }
 
-/// Turns an HTTP status and body into the `data` object or an error.
-pub fn data_from_body(status: u16, body: &str) -> Result<Value, GithubError> {
+/// [`data_from_response`] at the current time.
+pub fn data_from_body(
+    status: u16,
+    headers: &RateHeaders,
+    body: &str,
+) -> Result<Value, GithubError> {
+    data_from_response(status, headers, body, Utc::now())
+}
+
+/// Turns an HTTP response into the `data` object or an error.
+pub fn data_from_response(
+    status: u16,
+    headers: &RateHeaders,
+    body: &str,
+    now: DateTime<Utc>,
+) -> Result<Value, GithubError> {
     if status == 401 {
         return Err(GithubError::Unauthorized);
     }
@@ -116,6 +170,16 @@ pub fn data_from_body(status: u16, body: &str) -> Result<Value, GithubError> {
             .ok()
             .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_string))
             .unwrap_or_else(|| "no message".into());
+        let limited = status == 429
+            || (status == 403
+                && (headers.retry_after.is_some()
+                    || headers.remaining == Some(0)
+                    || message.to_lowercase().contains("rate limit")));
+        if limited {
+            return Err(GithubError::RateLimited {
+                until: headers.until(now),
+            });
+        }
         return Err(GithubError::Api(format!("HTTP {status}: {message}")));
     }
     let mut v = parsed.map_err(|e| GithubError::Decode(e.to_string()))?;
@@ -124,6 +188,14 @@ pub fn data_from_body(status: u16, body: &str) -> Result<Value, GithubError> {
         .and_then(Value::as_array)
         .filter(|e| !e.is_empty())
     {
+        if errors
+            .iter()
+            .any(|e| e.get("type").and_then(Value::as_str) == Some("RATE_LIMITED"))
+        {
+            return Err(GithubError::RateLimited {
+                until: headers.until(now),
+            });
+        }
         let msg = errors
             .iter()
             .map(|e| {
@@ -172,41 +244,121 @@ mod tests {
 
     #[test]
     fn body_ok() {
-        assert_eq!(data_from_body(200, r#"{"data":{"x":1}}"#).unwrap()["x"], 1);
+        assert_eq!(
+            data_from_body(200, &RateHeaders::default(), r#"{"data":{"x":1}}"#).unwrap()["x"],
+            1
+        );
     }
 
     #[test]
     fn body_graphql_errors() {
-        let e = data_from_body(200, r#"{"errors":[{"message":"a"},{"message":"b"}]}"#).unwrap_err();
+        let e = data_from_body(
+            200,
+            &RateHeaders::default(),
+            r#"{"errors":[{"message":"a"},{"message":"b"}]}"#,
+        )
+        .unwrap_err();
         assert!(matches!(e, GithubError::Api(m) if m == "a; b"));
     }
 
     #[test]
     fn body_401() {
         assert!(matches!(
-            data_from_body(401, "{}"),
+            data_from_body(401, &RateHeaders::default(), "{}"),
             Err(GithubError::Unauthorized)
         ));
     }
 
     #[test]
+    fn body_403_rate_limit_message_is_rate_limited() {
+        let e = data_from_body(
+            403,
+            &RateHeaders::default(),
+            r#"{"message":"API rate limit exceeded"}"#,
+        )
+        .unwrap_err();
+        assert!(matches!(e, GithubError::RateLimited { until: None }));
+    }
+
+    #[test]
     fn body_403_includes_message() {
-        let e = data_from_body(403, r#"{"message":"API rate limit exceeded"}"#).unwrap_err();
-        assert!(matches!(e, GithubError::Api(m) if m.contains("rate limit")));
+        let e = data_from_body(
+            403,
+            &RateHeaders::default(),
+            r#"{"message":"Must have admin rights"}"#,
+        )
+        .unwrap_err();
+        assert!(matches!(e, GithubError::Api(m) if m == "HTTP 403: Must have admin rights"));
     }
 
     #[test]
     fn body_garbage() {
         assert!(matches!(
-            data_from_body(200, "<html>"),
+            data_from_body(200, &RateHeaders::default(), "<html>"),
             Err(GithubError::Decode(_))
         ));
+    }
+
+    fn now() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+    }
+
+    #[test]
+    fn graphql_rate_limited_error() {
+        let h = RateHeaders {
+            reset: Some(1_800_000_600),
+            ..Default::default()
+        };
+        let body = r#"{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}"#;
+        let e = data_from_response(200, &h, body, now()).unwrap_err();
+        assert!(
+            matches!(e, GithubError::RateLimited { until: Some(t) } if t.timestamp() == 1_800_000_600)
+        );
+    }
+
+    #[test]
+    fn secondary_limit_uses_retry_after() {
+        let h = RateHeaders {
+            retry_after: Some(60),
+            ..Default::default()
+        };
+        let body = r#"{"message":"You have exceeded a secondary rate limit"}"#;
+        let e = data_from_response(403, &h, body, now()).unwrap_err();
+        assert!(
+            matches!(e, GithubError::RateLimited { until: Some(t) } if t.timestamp() == 1_800_000_060)
+        );
+    }
+
+    #[test]
+    fn exhausted_primary_limit_uses_reset() {
+        let h = RateHeaders {
+            remaining: Some(0),
+            reset: Some(1_800_000_900),
+            ..Default::default()
+        };
+        let e = data_from_response(403, &h, "{}", now()).unwrap_err();
+        assert!(
+            matches!(e, GithubError::RateLimited { until: Some(t) } if t.timestamp() == 1_800_000_900)
+        );
+    }
+
+    #[test]
+    fn status_429_is_rate_limited_even_without_headers() {
+        let e = data_from_response(429, &RateHeaders::default(), "{}", now()).unwrap_err();
+        assert!(matches!(e, GithubError::RateLimited { until: None }));
+    }
+
+    #[test]
+    fn plain_403_is_not_rate_limited() {
+        let body = r#"{"message":"Resource not accessible by integration"}"#;
+        let e = data_from_response(403, &RateHeaders::default(), body, now()).unwrap_err();
+        assert!(matches!(e, GithubError::Api(_)));
     }
 
     #[test]
     fn body_500_non_json() {
         assert!(
-            matches!(data_from_body(502, "<html>bad gateway"), Err(GithubError::Api(m)) if m.contains("502"))
+            matches!(data_from_body(502, &RateHeaders::default(), "<html>bad gateway"), Err(GithubError::Api(m)) if m.contains("502"))
         );
     }
 }

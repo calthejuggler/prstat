@@ -4,7 +4,7 @@ pub mod client;
 pub mod fetch;
 
 pub use client::{Client, GithubError, Graphql, resolve_token};
-pub use fetch::fetch_prs;
+pub use fetch::{Fetched, Fetcher, RateLimit, fetch_prs};
 
 #[cfg(test)]
 pub mod testutil {

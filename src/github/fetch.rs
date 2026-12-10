@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 const OWNER_QUERY: &str = "query($login:String!){repositoryOwner(login:$login){__typename}}";
 
@@ -17,7 +18,7 @@ const COMMENT_FIELDS: &str = "url body createdAt author{__typename login}";
 
 fn search_query() -> String {
     format!(
-        "query($q:String!,$after:String){{search(query:$q,type:ISSUE,first:25,after:$after){{\
+        "query($q:String!,$after:String){{rateLimit{{cost remaining resetAt}} search(query:$q,type:ISSUE,first:25,after:$after){{\
          pageInfo{{hasNextPage endCursor}} \
          nodes{{... on PullRequest{{\
          id number title url isDraft updatedAt headRefOid \
@@ -252,6 +253,21 @@ fn into_model(api: &dyn Graphql, raw: RawPr) -> Result<PullRequest, GithubError>
     })
 }
 
+/// GitHub's GraphQL budget after a fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimit {
+    pub remaining: u64,
+    pub reset_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fetched {
+    pub prs: Vec<PullRequest>,
+    /// From the last search page; `None` if GitHub did not report it.
+    pub rate_limit: Option<RateLimit>,
+}
+
 fn owner_is_org(api: &dyn Graphql, login: &str) -> Result<bool, GithubError> {
     let data = api.graphql(OWNER_QUERY, json!({ "login": login }))?;
     match data["repositoryOwner"]["__typename"].as_str() {
@@ -260,38 +276,56 @@ fn owner_is_org(api: &dyn Graphql, login: &str) -> Result<bool, GithubError> {
     }
 }
 
-/// Every open PR the token's user authored in the configured repos.
-pub fn fetch_prs(api: &dyn Graphql, cfg: &Config) -> Result<Vec<PullRequest>, GithubError> {
-    let mut orgs = Vec::new();
-    for r in &cfg.repos {
-        if let RepoSpec::Owner(o) = r
-            && owner_is_org(api, o)?
-        {
-            orgs.push(o.clone());
-        }
-    }
-    let q = search_string(cfg, &|o| orgs.iter().any(|x| x == o));
-    let query = search_query();
-    let mut prs = Vec::new();
-    let mut after: Option<String> = None;
-    loop {
-        let data = api.graphql(&query, json!({ "q": q, "after": after }))?;
-        let search: Connection<Value> = decode(data["search"].clone())?;
-        for node in search.nodes {
-            if node.as_object().is_none_or(|o| o.is_empty()) {
-                continue;
+/// Fetches repeatedly, remembering what never changes between refreshes
+/// (whether each `owner/*` is an organization) to save API calls.
+#[derive(Debug, Default)]
+pub struct Fetcher {
+    owner_is_org: HashMap<String, bool>,
+}
+
+impl Fetcher {
+    /// Every open PR the token's user authored in the configured repos.
+    pub fn fetch(&mut self, api: &dyn Graphql, cfg: &Config) -> Result<Fetched, GithubError> {
+        for r in &cfg.repos {
+            if let RepoSpec::Owner(o) = r
+                && !self.owner_is_org.contains_key(o)
+            {
+                let is_org = owner_is_org(api, o)?;
+                self.owner_is_org.insert(o.clone(), is_org);
             }
-            prs.push(into_model(api, decode(node)?)?);
         }
-        match search.page_info {
-            Some(PageInfo {
-                has_next_page: true,
-                end_cursor: Some(c),
-            }) => after = Some(c),
-            _ => break,
+        let q = search_string(cfg, &|o| self.owner_is_org.get(o).copied().unwrap_or(false));
+        let query = search_query();
+        let mut prs = Vec::new();
+        let mut rate_limit = None;
+        let mut after: Option<String> = None;
+        loop {
+            let data = api.graphql(&query, json!({ "q": q, "after": after }))?;
+            if let Some(rl) = data.get("rateLimit").filter(|v| !v.is_null()) {
+                rate_limit = Some(decode(rl.clone())?);
+            }
+            let search: Connection<Value> = decode(data["search"].clone())?;
+            for node in search.nodes {
+                if node.as_object().is_none_or(|o| o.is_empty()) {
+                    continue;
+                }
+                prs.push(into_model(api, decode(node)?)?);
+            }
+            match search.page_info {
+                Some(PageInfo {
+                    has_next_page: true,
+                    end_cursor: Some(c),
+                }) => after = Some(c),
+                _ => break,
+            }
         }
+        Ok(Fetched { prs, rate_limit })
     }
-    Ok(prs)
+}
+
+/// One-off fetch with a fresh [`Fetcher`].
+pub fn fetch_prs(api: &dyn Graphql, cfg: &Config) -> Result<Fetched, GithubError> {
+    Fetcher::default().fetch(api, cfg)
 }
 
 #[cfg(test)]
@@ -321,7 +355,7 @@ mod tests {
     #[test]
     fn parses_page() {
         let api = FakeApi::ok(&[PAGE]);
-        let prs = fetch_prs(&api, &cfg(r#"["acme/api"]"#)).unwrap();
+        let prs = fetch_prs(&api, &cfg(r#"["acme/api"]"#)).unwrap().prs;
         assert_eq!(prs.len(), 2);
         let p = &prs[0];
         assert_eq!(p.id, "PR_6134");
@@ -345,7 +379,7 @@ mod tests {
     #[test]
     fn parses_ghost_and_team() {
         let api = FakeApi::ok(&[PAGE]);
-        let prs = fetch_prs(&api, &cfg(r#"["acme/api"]"#)).unwrap();
+        let prs = fetch_prs(&api, &cfg(r#"["acme/api"]"#)).unwrap().prs;
         let p = &prs[0];
         assert_eq!(p.requested_reviewers, vec!["sam-dev"]);
         assert!(p.reviews[4].author.is_none());
@@ -363,7 +397,7 @@ mod tests {
         let mut page2: serde_json::Value = serde_json::from_str(PAGE).unwrap();
         page2["search"]["nodes"] = json!([page2["search"]["nodes"][2].clone()]);
         let api = FakeApi::new(vec![Ok(page1), Ok(page2)]);
-        let prs = fetch_prs(&api, &cfg(r#"["acme/api"]"#)).unwrap();
+        let prs = fetch_prs(&api, &cfg(r#"["acme/api"]"#)).unwrap().prs;
         assert_eq!(prs.len(), 3);
         assert_eq!(api.call(0).1["after"], serde_json::Value::Null);
         assert_eq!(api.call(1).1["after"], "c1");
@@ -378,7 +412,7 @@ mod tests {
             Ok(page),
             Ok(serde_json::from_str(MORE_COMMENTS).unwrap()),
         ]);
-        let prs = fetch_prs(&api, &cfg(r#"["acme/api"]"#)).unwrap();
+        let prs = fetch_prs(&api, &cfg(r#"["acme/api"]"#)).unwrap().prs;
         assert_eq!(prs[0].comments.len(), 3);
         assert_eq!(prs[0].comments[2].body, "later");
         assert_eq!(api.call(1).1, json!({"id": "PR_6134", "after": "x"}));
@@ -394,6 +428,41 @@ mod tests {
         assert_eq!(api.call(0).1["login"], "acme");
         assert!(api.call(1).1["q"].as_str().unwrap().ends_with("org:acme"));
         assert_eq!(api.call_count(), 2);
+    }
+
+    #[test]
+    fn reads_rate_limit() {
+        let mut page: serde_json::Value = serde_json::from_str(PAGE).unwrap();
+        page["rateLimit"] =
+            json!({"cost": 1, "remaining": 4321, "resetAt": "2026-12-04T20:00:00Z"});
+        let api = FakeApi::new(vec![Ok(page)]);
+        let f = fetch_prs(&api, &cfg(r#"["a/b"]"#)).unwrap();
+        let rl = f.rate_limit.unwrap();
+        assert_eq!(rl.remaining, 4321);
+        assert_eq!(rl.reset_at.to_rfc3339(), "2026-12-04T20:00:00+00:00");
+        assert!(api.call(0).0.contains("rateLimit{cost remaining resetAt}"));
+    }
+
+    #[test]
+    fn missing_rate_limit_is_none() {
+        let api = FakeApi::ok(&[PAGE]);
+        assert!(
+            fetch_prs(&api, &cfg(r#"["a/b"]"#))
+                .unwrap()
+                .rate_limit
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn fetcher_caches_owner_kind_across_refreshes() {
+        let api = FakeApi::ok(&[OWNER_ORG, PAGE, PAGE]);
+        let mut f = Fetcher::default();
+        let c = cfg(r#"["acme/*"]"#);
+        f.fetch(&api, &c).unwrap();
+        f.fetch(&api, &c).unwrap();
+        assert_eq!(api.call_count(), 3);
+        assert!(api.call(2).1["q"].as_str().unwrap().ends_with("org:acme"));
     }
 
     #[test]
