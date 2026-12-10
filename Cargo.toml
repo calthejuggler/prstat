@@ -2,6 +2,7 @@
 name = "prstat"
 version = "0.1.0"
 edition = "2024"
+description = "A board of your open pull requests, sorted by what each needs next"
 
 [dependencies]
 base64 = "0.23.1"
