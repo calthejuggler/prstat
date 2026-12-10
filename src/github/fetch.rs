@@ -7,26 +7,36 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::HashSet;
 
-const OWNER_QUERY: &str = "query($login:String!){repositoryOwner(login:$login){__typename}}";
+/// The most PRs asked for in one search page.
+const FULL_PAGE: u64 = 25;
+/// Room for PRs opened since the last refresh when sizing the first page.
+pub const PAGE_SLACK: u64 = 5;
+/// Follow-up pages fetched per connection per PR. A PR past this many
+/// (100 reviews or comments, 30 threads each) is shown with what was fetched.
+pub const MAX_EXTRA_PAGES: usize = 10;
 
 const REVIEW_FIELDS: &str = "state submittedAt author{__typename login}";
-const THREAD_FIELDS: &str =
-    "isResolved isOutdated comments(first:1){nodes{author{__typename login}}}";
+const THREAD_FIELDS: &str = "isResolved comments(first:1){nodes{author{__typename login}}}";
 const COMMENT_FIELDS: &str = "url body createdAt author{__typename login}";
 
+/// One page of search results. GitHub charges by the page size asked for, so
+/// `$first` is sized to the PRs expected, and 30 threads per PR keeps a full
+/// page at about 9 points (100 threads cost 26). Comments are only fetched
+/// when a bot marker needs them.
 fn search_query() -> String {
     format!(
-        "query($q:String!,$after:String){{rateLimit{{cost remaining resetAt}} search(query:$q,type:ISSUE,first:25,after:$after){{\
-         pageInfo{{hasNextPage endCursor}} \
+        "query($q:String!,$first:Int!,$after:String,$comments:Boolean!){{rateLimit{{remaining resetAt}} \
+         search(query:$q,type:ISSUE,first:$first,after:$after){{\
+         issueCount pageInfo{{hasNextPage endCursor}} \
          nodes{{... on PullRequest{{\
          id number title url isDraft updatedAt headRefOid \
          author{{login}} repository{{nameWithOwner}} \
          reviewRequests(first:50){{nodes{{requestedReviewer{{__typename ... on User{{login}} ... on Bot{{login}}}}}}}} \
          reviews(first:100){{pageInfo{{hasNextPage endCursor}} nodes{{{REVIEW_FIELDS}}}}} \
          reviewThreads(first:30){{pageInfo{{hasNextPage endCursor}} nodes{{{THREAD_FIELDS}}}}} \
-         comments(first:100){{pageInfo{{hasNextPage endCursor}} nodes{{{COMMENT_FIELDS}}}}}\
+         comments(first:100) @include(if:$comments){{pageInfo{{hasNextPage endCursor}} nodes{{{COMMENT_FIELDS}}}}}\
          }}}}}}}}"
     )
 }
@@ -39,17 +49,23 @@ fn more_query(connection: &str, fields: &str) -> String {
     )
 }
 
-/// The GitHub search string for the configured repos.
-pub fn search_string(cfg: &Config, owner_is_org: &dyn Fn(&str) -> bool) -> String {
+/// The GitHub search string for the configured repos. `user:` matches
+/// organizations too, so `owner/*` needs no lookup.
+pub fn search_string(cfg: &Config) -> String {
     let mut parts = vec!["is:pr is:open archived:false author:@me".to_string()];
     for r in &cfg.repos {
         parts.push(match r {
             RepoSpec::Repo { owner, name } => format!("repo:{owner}/{name}"),
-            RepoSpec::Owner(o) if owner_is_org(o) => format!("org:{o}"),
             RepoSpec::Owner(o) => format!("user:{o}"),
         });
     }
     parts.join(" ")
+}
+
+fn needs_comments(cfg: &Config) -> bool {
+    cfg.bot
+        .as_ref()
+        .is_some_and(|b| b.status_marker.is_some() || b.question_marker.is_some())
 }
 
 #[derive(Deserialize)]
@@ -57,6 +73,15 @@ pub fn search_string(cfg: &Config, owner_is_org: &dyn Fn(&str) -> bool) -> Strin
 struct PageInfo {
     has_next_page: bool,
     end_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Search {
+    #[serde(rename = "issueCount")]
+    issue_count: Option<u64>,
+    #[serde(rename = "pageInfo")]
+    page_info: Option<PageInfo>,
+    nodes: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -103,7 +128,6 @@ struct RawThreadComment {
 #[serde(rename_all = "camelCase")]
 struct RawThread {
     is_resolved: bool,
-    is_outdated: bool,
     comments: Connection<RawThreadComment>,
 }
 
@@ -148,7 +172,7 @@ struct RawPr {
     review_requests: Connection<RawRequest>,
     reviews: Connection<RawReview>,
     review_threads: Connection<RawThread>,
-    comments: Connection<RawComment>,
+    comments: Option<Connection<RawComment>>,
 }
 
 fn decode<T: DeserializeOwned>(v: Value) -> Result<T, GithubError> {
@@ -170,7 +194,8 @@ fn review_state(s: &str) -> Result<ReviewState, GithubError> {
     })
 }
 
-/// Pulls the remaining pages of one connection on one PR.
+/// Pulls the remaining pages of one connection on one PR, up to
+/// [`MAX_EXTRA_PAGES`].
 fn rest<T: DeserializeOwned>(
     api: &dyn Graphql,
     pr_id: &str,
@@ -180,14 +205,17 @@ fn rest<T: DeserializeOwned>(
 ) -> Result<Vec<T>, GithubError> {
     let mut nodes = first.nodes;
     let mut page = first.page_info;
-    while let Some(PageInfo {
-        has_next_page: true,
-        end_cursor,
-    }) = page
-    {
+    for _ in 0..MAX_EXTRA_PAGES {
+        let Some(PageInfo {
+            has_next_page: true,
+            end_cursor: Some(cursor),
+        }) = page
+        else {
+            break;
+        };
         let data = api.graphql(
             &more_query(connection, fields),
-            json!({"id": pr_id, "after": end_cursor}),
+            json!({"id": pr_id, "after": cursor}),
         )?;
         let conn: Connection<T> = decode(data["node"][connection].clone())?;
         nodes.extend(conn.nodes);
@@ -212,7 +240,6 @@ fn into_model(api: &dyn Graphql, raw: RawPr) -> Result<PullRequest, GithubError>
         .into_iter()
         .map(|t| Thread {
             is_resolved: t.is_resolved,
-            is_outdated: t.is_outdated,
             author: t
                 .comments
                 .nodes
@@ -221,7 +248,11 @@ fn into_model(api: &dyn Graphql, raw: RawPr) -> Result<PullRequest, GithubError>
                 .and_then(|c| actor(c.author)),
         })
         .collect();
-    let comments = rest(api, &id, "comments", COMMENT_FIELDS, raw.comments)?
+    let comments = match raw.comments {
+        Some(c) => rest(api, &id, "comments", COMMENT_FIELDS, c)?,
+        None => Vec::new(),
+    };
+    let comments = comments
         .into_iter()
         .map(|c| Comment {
             author: actor(c.author),
@@ -268,57 +299,67 @@ pub struct Fetched {
     pub rate_limit: Option<RateLimit>,
 }
 
-fn owner_is_org(api: &dyn Graphql, login: &str) -> Result<bool, GithubError> {
-    let data = api.graphql(OWNER_QUERY, json!({ "login": login }))?;
-    match data["repositoryOwner"]["__typename"].as_str() {
-        Some(t) => Ok(t == "Organization"),
-        None => Err(GithubError::Api(format!("unknown owner: {login}"))),
-    }
-}
-
-/// Fetches repeatedly, remembering what never changes between refreshes
-/// (whether each `owner/*` is an organization) to save API calls.
+/// Fetches repeatedly, remembering how many PRs the last fetch found so the
+/// next one asks for a page that size rather than a full one.
 #[derive(Debug, Default)]
 pub struct Fetcher {
-    owner_is_org: HashMap<String, bool>,
+    expected: Option<u64>,
 }
 
 impl Fetcher {
+    /// A fetcher whose first page is sized for about `count` PRs, such as the
+    /// number in the on-disk cache.
+    pub fn expecting(count: u64) -> Fetcher {
+        Fetcher {
+            expected: Some(count),
+        }
+    }
+
     /// Every open PR the token's user authored in the configured repos.
     pub fn fetch(&mut self, api: &dyn Graphql, cfg: &Config) -> Result<Fetched, GithubError> {
-        for r in &cfg.repos {
-            if let RepoSpec::Owner(o) = r
-                && !self.owner_is_org.contains_key(o)
-            {
-                let is_org = owner_is_org(api, o)?;
-                self.owner_is_org.insert(o.clone(), is_org);
-            }
-        }
-        let q = search_string(cfg, &|o| self.owner_is_org.get(o).copied().unwrap_or(false));
+        let q = search_string(cfg);
         let query = search_query();
+        let comments = needs_comments(cfg);
+        let mut first = self
+            .expected
+            .map_or(FULL_PAGE, |n| (n + PAGE_SLACK).min(FULL_PAGE));
         let mut prs = Vec::new();
+        let mut seen = HashSet::new();
         let mut rate_limit = None;
         let mut after: Option<String> = None;
         loop {
-            let data = api.graphql(&query, json!({ "q": q, "after": after }))?;
+            let vars = json!({ "q": q, "first": first, "after": after, "comments": comments });
+            let data = api.graphql(&query, vars)?;
             if let Some(rl) = data.get("rateLimit").filter(|v| !v.is_null()) {
                 rate_limit = Some(decode(rl.clone())?);
             }
-            let search: Connection<Value> = decode(data["search"].clone())?;
+            let search: Search = decode(data["search"].clone())?;
+            let mut returned = 0;
             for node in search.nodes {
+                returned += 1;
+                // Items we can't read (another org's SSO, say) come back empty.
                 if node.as_object().is_none_or(|o| o.is_empty()) {
                     continue;
                 }
-                prs.push(into_model(api, decode(node)?)?);
+                let raw: RawPr = decode(node)?;
+                // Results can shift between pages; keep the first copy.
+                if seen.insert(raw.id.clone()) {
+                    prs.push(into_model(api, raw)?);
+                }
             }
             match search.page_info {
                 Some(PageInfo {
                     has_next_page: true,
                     end_cursor: Some(c),
-                }) => after = Some(c),
+                }) if returned > 0 => after = Some(c),
                 _ => break,
             }
+            let left = search
+                .issue_count
+                .map_or(FULL_PAGE, |n| n.saturating_sub(prs.len() as u64));
+            first = left.clamp(1, FULL_PAGE);
         }
+        self.expected = Some(prs.len() as u64);
         Ok(Fetched { prs, rate_limit })
     }
 }
@@ -336,29 +377,138 @@ mod tests {
     use serde_json::json;
 
     const PAGE: &str = include_str!("../../tests/fixtures/search_page.json");
-    const OWNER_ORG: &str = include_str!("../../tests/fixtures/owner_org.json");
     const MORE_COMMENTS: &str = include_str!("../../tests/fixtures/more_comments.json");
 
     fn cfg(repos: &str) -> Config {
         Config::from_toml(&format!("repos = {repos}")).unwrap()
     }
 
+    fn page_with(nodes: serde_json::Value, count: u64, next: Option<&str>) -> String {
+        let mut page: serde_json::Value = serde_json::from_str(PAGE).unwrap();
+        page["search"]["nodes"] = nodes;
+        page["search"]["issueCount"] = json!(count);
+        page["search"]["pageInfo"] = json!({"hasNextPage": next.is_some(), "endCursor": next});
+        page.to_string()
+    }
+
+    fn marker_cfg() -> Config {
+        Config::from_toml("[bot]\nlogin = \"b\"\nquestion_marker = \"q\"").unwrap()
+    }
+
     #[test]
     fn search_string_without_repos_searches_everywhere() {
-        let c = Config::from_toml("").unwrap();
         assert_eq!(
-            search_string(&c, &|_| false),
+            search_string(&Config::default()),
             "is:pr is:open archived:false author:@me"
         );
     }
 
     #[test]
-    fn search_string_mixes_repo_org_user() {
-        let c = cfg(r#"["a/b","acme/*","cal/*"]"#);
+    fn owners_use_user_qualifier_which_also_matches_orgs() {
+        let c = cfg(r#"["a/b","acme/*"]"#);
         assert_eq!(
-            search_string(&c, &|o| o == "acme"),
-            "is:pr is:open archived:false author:@me repo:a/b org:acme user:cal"
+            search_string(&c),
+            "is:pr is:open archived:false author:@me repo:a/b user:acme"
         );
+        let api = FakeApi::ok(&[PAGE]);
+        fetch_prs(&api, &c).unwrap();
+        assert_eq!(api.call_count(), 1, "no owner lookup");
+    }
+
+    #[test]
+    fn first_fetch_asks_for_a_full_page_then_sizes_to_what_it_found() {
+        // GitHub charges for the page size asked for, not the PRs returned:
+        // 25 costs 9 points, 5 costs 2 (rateLimit(dryRun:true)).
+        let api = FakeApi::ok(&[PAGE, PAGE]);
+        let mut f = Fetcher::default();
+        let c = cfg(r#"["a/b"]"#);
+        f.fetch(&api, &c).unwrap();
+        f.fetch(&api, &c).unwrap();
+        assert_eq!(api.call(0).1["first"], 25);
+        assert_eq!(api.call(1).1["first"], 2 + PAGE_SLACK);
+    }
+
+    #[test]
+    fn expected_count_seeds_the_first_page() {
+        let api = FakeApi::ok(&[PAGE]);
+        Fetcher::expecting(40)
+            .fetch(&api, &cfg(r#"["a/b"]"#))
+            .unwrap();
+        assert_eq!(api.call(0).1["first"], 25);
+        let api = FakeApi::ok(&[PAGE]);
+        Fetcher::expecting(0)
+            .fetch(&api, &cfg(r#"["a/b"]"#))
+            .unwrap();
+        assert_eq!(api.call(0).1["first"], PAGE_SLACK);
+    }
+
+    #[test]
+    fn later_pages_ask_only_for_what_is_left() {
+        let nodes: serde_json::Value = serde_json::from_str(PAGE).unwrap();
+        let one = json!([nodes["search"]["nodes"][0].clone()]);
+        let two = json!([nodes["search"]["nodes"][2].clone()]);
+        let api = FakeApi::ok(&[&page_with(one, 2, Some("c1")), &page_with(two, 2, None)]);
+        let prs = Fetcher::expecting(0)
+            .fetch(&api, &cfg(r#"["a/b"]"#))
+            .unwrap()
+            .prs;
+        assert_eq!(prs.len(), 2);
+        assert_eq!(api.call(1).1["first"], 1);
+    }
+
+    #[test]
+    fn duplicate_prs_across_pages_are_dropped() {
+        let nodes: serde_json::Value = serde_json::from_str(PAGE).unwrap();
+        let one = json!([nodes["search"]["nodes"][0].clone()]);
+        let api = FakeApi::ok(&[
+            &page_with(one.clone(), 2, Some("c1")),
+            &page_with(one, 2, None),
+        ]);
+        let prs = fetch_prs(&api, &cfg(r#"["a/b"]"#)).unwrap().prs;
+        assert_eq!(prs.len(), 1);
+    }
+
+    #[test]
+    fn comments_are_only_fetched_when_a_bot_marker_needs_them() {
+        let api = FakeApi::ok(&[PAGE, PAGE]);
+        fetch_prs(&api, &cfg(r#"["a/b"]"#)).unwrap();
+        fetch_prs(&api, &marker_cfg()).unwrap();
+        assert!(
+            api.call(0)
+                .0
+                .contains("comments(first:100) @include(if:$comments)")
+        );
+        assert_eq!(api.call(0).1["comments"], false);
+        assert_eq!(api.call(1).1["comments"], true);
+    }
+
+    #[test]
+    fn search_query_keeps_threads_cheap() {
+        // 30 threads per PR keeps a full page at about 9 points; 100 cost 26.
+        assert!(search_query().contains("reviewThreads(first:30)"));
+    }
+
+    #[test]
+    fn nested_pagination_stops_on_a_missing_cursor() {
+        let mut page: serde_json::Value = serde_json::from_str(PAGE).unwrap();
+        page["search"]["nodes"][0]["reviews"]["pageInfo"] =
+            json!({"hasNextPage": true, "endCursor": null});
+        let api = FakeApi::new(vec![Ok(page)]);
+        fetch_prs(&api, &cfg(r#"["a/b"]"#)).unwrap();
+        assert_eq!(api.call_count(), 1);
+    }
+
+    #[test]
+    fn nested_pagination_is_capped() {
+        let mut page: serde_json::Value = serde_json::from_str(PAGE).unwrap();
+        page["search"]["nodes"][0]["reviews"]["pageInfo"] =
+            json!({"hasNextPage": true, "endCursor": "x"});
+        let more = json!({"node": {"reviews": {"pageInfo": {"hasNextPage": true, "endCursor": "y"}, "nodes": []}}});
+        let mut responses = vec![Ok(page)];
+        responses.extend((0..MAX_EXTRA_PAGES + 5).map(|_| Ok(more.clone())));
+        let api = FakeApi::new(responses);
+        fetch_prs(&api, &cfg(r#"["a/b"]"#)).unwrap();
+        assert_eq!(api.call_count(), 1 + MAX_EXTRA_PAGES);
     }
 
     #[test]
@@ -376,7 +526,7 @@ mod tests {
         assert_eq!(p.reviews.len(), 5);
         assert_eq!(p.reviews[2].state, ReviewState::ChangesRequested);
         assert_eq!(p.threads.len(), 3);
-        assert!(p.threads[0].is_outdated && !p.threads[0].is_resolved);
+        assert!(!p.threads[0].is_resolved);
         assert_eq!(p.comments.len(), 2);
         assert!(prs[1].is_draft);
         assert_eq!(
@@ -404,7 +554,9 @@ mod tests {
         let mut page1: serde_json::Value = serde_json::from_str(PAGE).unwrap();
         page1["search"]["pageInfo"] = json!({"hasNextPage": true, "endCursor": "c1"});
         let mut page2: serde_json::Value = serde_json::from_str(PAGE).unwrap();
-        page2["search"]["nodes"] = json!([page2["search"]["nodes"][2].clone()]);
+        let mut other = page2["search"]["nodes"][2].clone();
+        other["id"] = json!("PR_OTHER");
+        page2["search"]["nodes"] = json!([other]);
         let api = FakeApi::new(vec![Ok(page1), Ok(page2)]);
         let prs = fetch_prs(&api, &cfg(r#"["acme/api"]"#)).unwrap().prs;
         assert_eq!(prs.len(), 3);
@@ -430,25 +582,6 @@ mod tests {
     }
 
     #[test]
-    fn resolves_owner_kind_once() {
-        let api = FakeApi::ok(&[OWNER_ORG, PAGE]);
-        fetch_prs(&api, &cfg(r#"["acme/*"]"#)).unwrap();
-        assert!(api.call(0).0.contains("repositoryOwner"));
-        assert_eq!(api.call(0).1["login"], "acme");
-        assert!(api.call(1).1["q"].as_str().unwrap().ends_with("org:acme"));
-        assert_eq!(api.call_count(), 2);
-    }
-
-    #[test]
-    fn search_query_stays_cheap() {
-        // 30 threads per page keeps one search page at about 9 GraphQL points
-        // (measured with rateLimit(dryRun:true)); 100 cost 26.
-        let q = search_query();
-        assert!(q.contains("search(query:$q,type:ISSUE,first:25"));
-        assert!(q.contains("reviewThreads(first:30)"));
-    }
-
-    #[test]
     fn reads_rate_limit() {
         let mut page: serde_json::Value = serde_json::from_str(PAGE).unwrap();
         page["rateLimit"] =
@@ -458,7 +591,7 @@ mod tests {
         let rl = f.rate_limit.unwrap();
         assert_eq!(rl.remaining, 4321);
         assert_eq!(rl.reset_at.to_rfc3339(), "2026-12-04T20:00:00+00:00");
-        assert!(api.call(0).0.contains("rateLimit{cost remaining resetAt}"));
+        assert!(api.call(0).0.contains("rateLimit{remaining resetAt}"));
     }
 
     #[test]
@@ -470,31 +603,6 @@ mod tests {
                 .rate_limit
                 .is_none()
         );
-    }
-
-    #[test]
-    fn fetcher_caches_owner_kind_across_refreshes() {
-        let api = FakeApi::ok(&[OWNER_ORG, PAGE, PAGE]);
-        let mut f = Fetcher::default();
-        let c = cfg(r#"["acme/*"]"#);
-        f.fetch(&api, &c).unwrap();
-        f.fetch(&api, &c).unwrap();
-        assert_eq!(api.call_count(), 3);
-        assert!(api.call(2).1["q"].as_str().unwrap().ends_with("org:acme"));
-    }
-
-    #[test]
-    fn user_owner_uses_user_qualifier() {
-        let api = FakeApi::ok(&[r#"{"repositoryOwner":{"__typename":"User"}}"#, PAGE]);
-        fetch_prs(&api, &cfg(r#"["cal/*"]"#)).unwrap();
-        assert!(api.call(1).1["q"].as_str().unwrap().ends_with("user:cal"));
-    }
-
-    #[test]
-    fn unknown_owner_is_error() {
-        let api = FakeApi::ok(&[r#"{"repositoryOwner":null}"#]);
-        let e = fetch_prs(&api, &cfg(r#"["acme/*"]"#)).unwrap_err();
-        assert!(matches!(e, GithubError::Api(m) if m.contains("acme")));
     }
 
     #[test]

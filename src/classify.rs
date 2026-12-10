@@ -353,8 +353,8 @@ mod tests {
         p.reviews.push(review(BOT, ChangesRequested, 9));
         p.reviews.push(review("sam", ChangesRequested, 5));
         p.reviews.push(review("sam", Approved, 8));
-        p.threads.push(thread(Some(BOT), false, true));
-        p.threads.push(thread(Some("sam"), false, false));
+        p.threads.push(thread(Some(BOT), false));
+        p.threads.push(thread(Some("sam"), false));
         submitted(&mut p);
         let c = classify(&p, &cfg());
         assert_eq!(c.column, Column::FixComments);
@@ -413,7 +413,7 @@ mod tests {
     fn open_thread_beats_waiting() {
         let mut p = pr();
         p.comments.push(comment(BOT, REVIEWING, 1, 0));
-        p.threads.push(thread(Some(BOT), false, false));
+        p.threads.push(thread(Some(BOT), false));
         assert_eq!(col(&p), Column::FixComments);
     }
 
@@ -498,10 +498,9 @@ mod tests {
     #[test]
     fn ignored_bot_thread() {
         let mut p = lfr_pr();
-        p.threads.push(thread(Some("coderabbitai"), false, false));
+        p.threads.push(thread(Some("coderabbitai"), false));
         p.threads.push(crate::model::Thread {
             is_resolved: false,
-            is_outdated: false,
             author: Some(Actor {
                 login: "some-app".into(),
                 is_bot_account: true,
@@ -520,14 +519,14 @@ mod tests {
     #[test]
     fn ghost_thread_counts() {
         let mut p = lfr_pr();
-        p.threads.push(thread(None, false, false));
+        p.threads.push(thread(None, false));
         assert_eq!(col(&p), Column::FixComments);
     }
 
     #[test]
     fn resolved_threads_do_not_count() {
         let mut p = lfr_pr();
-        p.threads.push(thread(Some("sam"), true, false));
+        p.threads.push(thread(Some("sam"), true));
         assert_eq!(col(&p), Column::Lfr);
     }
 
@@ -608,7 +607,7 @@ mod tests {
     #[test]
     fn no_bot_fix() {
         let mut p = pr();
-        p.threads.push(thread(Some("sam"), false, false));
+        p.threads.push(thread(Some("sam"), false));
         assert_eq!(classify(&p, &no_bot()).column, Column::FixComments);
     }
 

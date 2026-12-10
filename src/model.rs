@@ -31,7 +31,6 @@ pub struct Review {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Thread {
     pub is_resolved: bool,
-    pub is_outdated: bool,
     pub author: Option<Actor>,
 }
 
@@ -127,10 +126,9 @@ pub mod testutil {
         }
     }
 
-    pub fn thread(login: Option<&str>, resolved: bool, outdated: bool) -> Thread {
+    pub fn thread(login: Option<&str>, resolved: bool) -> Thread {
         Thread {
             is_resolved: resolved,
-            is_outdated: outdated,
             author: login.map(actor),
         }
     }

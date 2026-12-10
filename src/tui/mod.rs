@@ -86,13 +86,13 @@ fn refresh(
 /// Serves requests until the sending side closes. Queued refreshes are
 /// collapsed into one, so key mashing never multiplies API calls.
 pub fn worker(
+    mut fetcher: Fetcher,
     api: &dyn Graphql,
     cfg: &Config,
     cache_file: Option<&Path>,
     rx: Receiver<Request>,
     tx: Sender<Event>,
 ) {
-    let mut fetcher = Fetcher::default();
     let bot = cfg.bot.as_ref();
     while let Ok(first) = rx.recv() {
         let batch: Vec<Request> = std::iter::once(first).chain(rx.try_iter()).collect();
@@ -136,7 +136,19 @@ pub fn run(cfg: Config, client: Client) -> std::io::Result<()> {
     let cached = cache_file
         .as_deref()
         .and_then(|p| cache::load(p, &cache::cache_key(&cfg)));
-    std::thread::spawn(move || worker(&client, &worker_cfg, cache_file.as_deref(), req_rx, ev_tx));
+    let fetcher = cached
+        .as_ref()
+        .map_or_else(Fetcher::default, |c| Fetcher::expecting(c.prs.len() as u64));
+    std::thread::spawn(move || {
+        worker(
+            fetcher,
+            &client,
+            &worker_cfg,
+            cache_file.as_deref(),
+            req_rx,
+            ev_tx,
+        )
+    });
 
     let mut app = App::new(&cfg);
     if let Some(snap) = cached {
@@ -233,7 +245,7 @@ mod tests {
             req_tx.send(r).unwrap();
         }
         drop(req_tx);
-        worker(api, &cfg(), None, req_rx, ev_tx);
+        worker(Fetcher::default(), api, &cfg(), None, req_rx, ev_tx);
         ev_rx.try_iter().collect()
     }
 
@@ -260,7 +272,7 @@ mod tests {
         let (ev_tx, _ev_rx) = mpsc::channel();
         req_tx.send(Request::Refresh).unwrap();
         drop(req_tx);
-        worker(&api, &cfg(), Some(&path), req_rx, ev_tx);
+        worker(Fetcher::default(), &api, &cfg(), Some(&path), req_rx, ev_tx);
         let snap = crate::cache::load(&path, &crate::cache::cache_key(&cfg())).unwrap();
         assert_eq!(snap.prs.len(), 2);
     }
@@ -273,7 +285,7 @@ mod tests {
         let (ev_tx, _ev_rx) = mpsc::channel();
         req_tx.send(Request::Refresh).unwrap();
         drop(req_tx);
-        worker(&api, &cfg(), Some(&path), req_rx, ev_tx);
+        worker(Fetcher::default(), &api, &cfg(), Some(&path), req_rx, ev_tx);
         assert!(!path.exists());
     }
 
