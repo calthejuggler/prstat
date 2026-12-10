@@ -11,10 +11,14 @@ use std::collections::HashSet;
 
 /// The most PRs asked for in one search page.
 const FULL_PAGE: u64 = 25;
-/// Room for PRs opened since the last refresh when sizing the first page.
-pub const PAGE_SLACK: u64 = 5;
+/// Room for a PR opened since the last refresh when sizing the first page.
+/// More than that costs one extra request, once.
+pub const PAGE_SLACK: u64 = 1;
+/// Search pages followed per refresh. GitHub stops search at 1000 results
+/// (40 pages), so more only happens with a broken or hostile endpoint.
+pub const MAX_SEARCH_PAGES: usize = 40;
 /// Follow-up pages fetched per connection per PR. A PR past this many
-/// (100 reviews or comments, 30 threads each) is shown with what was fetched.
+/// (100 reviews or comments, 10 threads each) is shown with what was fetched.
 pub const MAX_EXTRA_PAGES: usize = 10;
 
 const REVIEW_FIELDS: &str = "state submittedAt author{__typename login}";
@@ -22,9 +26,10 @@ const THREAD_FIELDS: &str = "isResolved comments(first:1){nodes{author{__typenam
 const COMMENT_FIELDS: &str = "url body createdAt author{__typename login}";
 
 /// One page of search results. GitHub charges by the page size asked for, so
-/// `$first` is sized to the PRs expected, and 30 threads per PR keeps a full
-/// page at about 9 points (100 threads cost 26). Comments are only fetched
-/// when a bot marker needs them.
+/// `$first` is sized to the PRs expected. Threads are most of the cost: 10
+/// per PR keeps a full page at 4 points (30 cost 9), and a PR with more
+/// fetches the rest a page at a time. Comments are only fetched when a bot
+/// marker needs them.
 fn search_query() -> String {
     format!(
         "query($q:String!,$first:Int!,$after:String,$comments:Boolean!){{rateLimit{{remaining resetAt}} \
@@ -35,7 +40,7 @@ fn search_query() -> String {
          author{{login}} repository{{nameWithOwner}} \
          reviewRequests(first:50){{nodes{{requestedReviewer{{__typename ... on User{{login}} ... on Bot{{login}}}}}}}} \
          reviews(first:100){{pageInfo{{hasNextPage endCursor}} nodes{{{REVIEW_FIELDS}}}}} \
-         reviewThreads(first:30){{pageInfo{{hasNextPage endCursor}} nodes{{{THREAD_FIELDS}}}}} \
+         reviewThreads(first:10){{pageInfo{{hasNextPage endCursor}} nodes{{{THREAD_FIELDS}}}}} \
          comments(first:100) @include(if:$comments){{pageInfo{{hasNextPage endCursor}} nodes{{{COMMENT_FIELDS}}}}}\
          }}}}}}}}"
     )
@@ -228,7 +233,8 @@ fn rest<T: DeserializeOwned>(
             &more_query(connection, fields),
             json!({"id": pr_id, "after": cursor}),
         )?;
-        let conn: Connection<T> = decode(data["node"][connection].clone())?;
+        let mut data = data;
+        let conn: Connection<T> = decode(data["node"][connection].take())?;
         nodes.extend(conn.nodes);
         page = conn.page_info;
     }
@@ -339,15 +345,18 @@ impl Fetcher {
         let mut seen = HashSet::new();
         let mut rate_limit = None;
         let mut hidden = 0;
+        // Every result GitHub sent, readable or not: that's what issueCount
+        // and the next page size are about.
+        let mut returned: u64 = 0;
         let mut after: Option<String> = None;
-        loop {
+        for _ in 0..MAX_SEARCH_PAGES {
             let vars = json!({ "q": q, "first": first, "after": after, "comments": comments });
-            let data = api.graphql(&query, vars)?;
+            let mut data = api.graphql(&query, vars)?;
             if let Some(rl) = data.get("rateLimit").filter(|v| !v.is_null()) {
                 rate_limit = Some(decode(rl.clone())?);
             }
-            let search: Search = decode(data["search"].clone())?;
-            let mut returned = 0;
+            let search: Search = decode(data["search"].take())?;
+            let before = returned;
             for node in search.nodes {
                 returned += 1;
                 // Items we can't read (another org's SSO, say) come back null.
@@ -368,15 +377,17 @@ impl Fetcher {
                 Some(PageInfo {
                     has_next_page: true,
                     end_cursor: Some(c),
-                }) if returned > 0 => after = Some(c),
+                }) if returned > before => after = Some(c),
                 _ => break,
             }
-            let left = search
-                .issue_count
-                .map_or(FULL_PAGE, |n| n.saturating_sub(prs.len() as u64));
-            first = left.clamp(1, FULL_PAGE);
+            // A count that lags behind (PRs opened mid-refresh) would leave
+            // nothing; ask for a full page rather than one at a time.
+            first = match search.issue_count.map(|n| n.saturating_sub(returned)) {
+                Some(left) if left > 0 => left.min(FULL_PAGE),
+                _ => FULL_PAGE,
+            };
         }
-        self.expected = Some(prs.len() as u64);
+        self.expected = Some(returned);
         Ok(Fetched {
             prs,
             rate_limit,
@@ -446,7 +457,8 @@ mod tests {
         f.fetch(&api, &c).unwrap();
         f.fetch(&api, &c).unwrap();
         assert_eq!(api.call(0).1["first"], 25);
-        assert_eq!(api.call(1).1["first"], 2 + PAGE_SLACK);
+        // PAGE holds 3 results (2 PRs and an empty node); all take a slot.
+        assert_eq!(api.call(1).1["first"], 3 + PAGE_SLACK);
     }
 
     #[test]
@@ -505,8 +517,53 @@ mod tests {
 
     #[test]
     fn search_query_keeps_threads_cheap() {
-        // 30 threads per PR keeps a full page at about 9 points; 100 cost 26.
-        assert!(search_query().contains("reviewThreads(first:30)"));
+        // Threads are most of the cost: a full page costs 9 points with 30
+        // per PR and 4 with 10 (rateLimit(dryRun:true)). More cost a point
+        // a page.
+        assert!(search_query().contains("reviewThreads(first:10)"));
+        assert_eq!(PAGE_SLACK, 1);
+    }
+
+    #[test]
+    fn an_understated_count_does_not_shrink_pages_to_one() {
+        let nodes: serde_json::Value = serde_json::from_str(PAGE).unwrap();
+        let one = json!([nodes["search"]["nodes"][0].clone()]);
+        let two = json!([nodes["search"]["nodes"][2].clone()]);
+        let api = FakeApi::ok(&[&page_with(one, 1, Some("c1")), &page_with(two, 1, None)]);
+        Fetcher::expecting(0)
+            .fetch(&api, &cfg(r#"["a/b"]"#))
+            .unwrap();
+        assert_eq!(api.call(1).1["first"], FULL_PAGE);
+    }
+
+    #[test]
+    fn hidden_prs_count_towards_the_next_page_size() {
+        let nodes: serde_json::Value = serde_json::from_str(PAGE).unwrap();
+        let mut list = vec![nodes["search"]["nodes"][0].clone()];
+        list.extend(std::iter::repeat_n(serde_json::Value::Null, 4));
+        let api = FakeApi::ok(&[&page_with(json!(list), 5, None), PAGE]);
+        let mut f = Fetcher::default();
+        let c = cfg(r#"["a/b"]"#);
+        assert_eq!(f.fetch(&api, &c).unwrap().hidden, 4);
+        f.fetch(&api, &c).unwrap();
+        assert_eq!(api.call(1).1["first"], 5 + PAGE_SLACK);
+    }
+
+    #[test]
+    fn search_pagination_is_capped() {
+        let nodes: serde_json::Value = serde_json::from_str(PAGE).unwrap();
+        let pages: Vec<String> = (0..MAX_SEARCH_PAGES + 5)
+            .map(|i| {
+                let mut n = nodes["search"]["nodes"][0].clone();
+                n["id"] = json!(format!("PR_{i}"));
+                page_with(json!([n]), 1000, Some("next"))
+            })
+            .collect();
+        let refs: Vec<&str> = pages.iter().map(String::as_str).collect();
+        let api = FakeApi::ok(&refs);
+        let prs = fetch_prs(&api, &cfg(r#"["a/b"]"#)).unwrap().prs;
+        assert_eq!(api.call_count(), MAX_SEARCH_PAGES);
+        assert_eq!(prs.len(), MAX_SEARCH_PAGES);
     }
 
     #[test]
