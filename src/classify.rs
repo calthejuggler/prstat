@@ -9,9 +9,11 @@
 //!    hasn't been re-requested.
 //! 3. Waiting for bot: the bot is requested, or its status comment is missing
 //!    or doesn't say the review was submitted.
-//! 4. Fix comments: the bot finished without approving.
-//! 5. LFR: no human has approved, or some human's verdict isn't an approval.
-//! 6. Ready to merge: every human with a verdict approved, and at least one did.
+//! 4. Self-review: the bot's latest verdict was dismissed (say, on push), so
+//!    it needs requesting again.
+//! 5. Fix comments: the bot finished without approving.
+//! 6. LFR: no human has approved, or some human's verdict isn't an approval.
+//! 7. Ready to merge: every human with a verdict approved, and at least one did.
 //!
 //! "Human" means anyone but the PR author, the bot, accounts in
 //! `reviewers.ignore` and GitHub App bots.
@@ -76,6 +78,8 @@ pub enum Reason {
     BotStatus(String),
     BotChangesRequested,
     BotNotApproved,
+    /// The bot's latest verdict was dismissed (say, on push): re-request it.
+    BotReviewDismissed,
     ApprovedBy(String),
 }
 
@@ -100,6 +104,7 @@ impl fmt::Display for Reason {
             Reason::BotStatus(h) => f.write_str(h),
             Reason::BotChangesRequested => f.write_str("bot requested changes"),
             Reason::BotNotApproved => f.write_str("bot has not approved"),
+            Reason::BotReviewDismissed => f.write_str("bot review dismissed"),
             Reason::ApprovedBy(l) => write!(f, "✓ {l}"),
         }
     }
@@ -203,6 +208,18 @@ pub fn classify(pr: &PullRequest, cfg: &Config) -> Classification {
         .collect();
     let human_approved = !approvers.is_empty() && human.values().all(|v| *v == Verdict::Approved);
     let bot_requested = bot_cfg.is_some_and(|b| requested(&b.login));
+    let bot_dismissed = pr
+        .reviews
+        .iter()
+        .filter(|r| r.author.as_ref().is_some_and(|a| is_bot(&a.login)))
+        .filter(|r| {
+            matches!(
+                r.state,
+                ReviewState::Approved | ReviewState::ChangesRequested | ReviewState::Dismissed
+            )
+        })
+        .max_by_key(|r| r.submitted_at)
+        .is_some_and(|r| r.state == ReviewState::Dismissed);
     let bot_engaged = bot_requested
         || status.is_some()
         || pr
@@ -264,8 +281,13 @@ pub fn classify(pr: &PullRequest, cfg: &Config) -> Classification {
         }
         reasons.extend(approved_by(false));
         Column::WaitingForBot
+    } else if bot_dismissed {
+        // Rule 4: nothing to fix; the bot needs asking again.
+        reasons.push(Reason::BotReviewDismissed);
+        reasons.extend(approved_by(false));
+        Column::SelfReview
     } else if bot_cfg.is_some() && bot_verdict != Some(Verdict::Approved) {
-        // Rule 4.
+        // Rule 5.
         reasons.push(if bot_verdict == Some(Verdict::ChangesRequested) {
             Reason::BotChangesRequested
         } else {
@@ -274,11 +296,11 @@ pub fn classify(pr: &PullRequest, cfg: &Config) -> Classification {
         reasons.extend(approved_by(false));
         Column::FixComments
     } else if !human_approved {
-        // Rule 5.
+        // Rule 6.
         reasons.extend(approved_by(true));
         Column::Lfr
     } else {
-        // Rule 6.
+        // Rule 7.
         reasons.extend(approved_by(true));
         Column::ReadyToMerge
     };
@@ -472,12 +494,37 @@ mod tests {
     }
 
     #[test]
-    fn dismissed_bot_review_is_not_an_approval() {
+    fn dismissed_bot_review_means_re_request_the_bot() {
+        // Approvals dismissed on push: nothing to fix, the next step is r.
         let mut p = pr();
         p.reviews.push(review(BOT, Approved, 10));
         p.reviews.push(review(BOT, Dismissed, 11));
         submitted(&mut p);
+        let c = classify(&p, &cfg());
+        assert_eq!(c.column, Column::SelfReview);
+        assert_eq!(c.reasons, vec![Reason::BotReviewDismissed]);
+        assert_eq!(
+            Reason::BotReviewDismissed.to_string(),
+            "bot review dismissed"
+        );
+    }
+
+    #[test]
+    fn dismissed_bot_review_with_open_threads_is_still_fix_comments() {
+        let mut p = pr();
+        p.reviews.push(review(BOT, Dismissed, 11));
+        p.threads.push(thread(Some(BOT), false));
+        submitted(&mut p);
         assert_eq!(col(&p), Column::FixComments);
+    }
+
+    #[test]
+    fn re_requested_bot_after_dismissal_is_waiting() {
+        let mut p = pr();
+        p.reviews.push(review(BOT, Dismissed, 11));
+        p.requested_reviewers.push(BOT.into());
+        submitted(&mut p);
+        assert_eq!(col(&p), Column::WaitingForBot);
     }
 
     #[test]
