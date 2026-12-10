@@ -1,8 +1,10 @@
 //! Talking to GitHub's GraphQL API.
 
+pub mod actions;
 pub mod client;
 pub mod fetch;
 
+pub use actions::make_ready;
 pub use client::{Client, GithubError, Graphql, resolve_token};
 pub use fetch::{Fetched, Fetcher, RateLimit, fetch_prs};
 
