@@ -1,6 +1,9 @@
 use clap::{Parser, Subcommand};
 use color_eyre::Result;
+use color_eyre::eyre::WrapErr;
 use prstat::config::Config;
+use prstat::github::{Client, fetch_prs, resolve_token};
+use prstat::list;
 use std::path::PathBuf;
 
 /// A board of your open pull requests, sorted by what each needs next.
@@ -30,7 +33,25 @@ fn main() -> Result<()> {
         .display_env_section(false)
         .install()?;
     let cli = Cli::parse();
-    let _cfg = Config::load(cli.config.as_deref())?;
-    let _ = cli.command;
+    let cfg = Config::load(cli.config.as_deref())?;
+    let client = Client::new(&cfg.api_url, resolve_token()?);
+    match cli.command {
+        Some(Command::List { json }) => {
+            let fetched = fetch_prs(&client, &cfg).wrap_err("could not fetch pull requests")?;
+            let cards = list::cards(fetched.prs, &cfg);
+            if json {
+                println!("{}", list::render_json(&cards));
+            } else {
+                print!("{}", list::render_text(&cards, &cfg));
+            }
+        }
+        None => {
+            // The board arrives in Task 10.
+            print!(
+                "{}",
+                list::render_text(&list::cards(fetch_prs(&client, &cfg)?.prs, &cfg), &cfg)
+            );
+        }
+    }
     Ok(())
 }
