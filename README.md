@@ -156,6 +156,14 @@ the bot's last review covered an older commit than the current head.
 | `?` | Help |
 | `q` `ctrl-c` | Quit |
 
+## Cache
+
+After each successful refresh the board saves your PRs to
+`$XDG_CACHE_HOME/prstat/cache.json` (usually `~/.cache/prstat/cache.json`),
+readable only by you. Next time it opens, it shows those straight away while
+the first refresh runs. Changing `repos` or `api_url` makes it ignore the old
+cache until the next refresh replaces it. Deleting the file is always safe.
+
 ## Rate limits
 
 One refresh costs about 9 of GitHub's 5,000 GraphQL points per hour (more if

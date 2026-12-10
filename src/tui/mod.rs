@@ -4,6 +4,7 @@ pub mod app;
 pub mod theme;
 pub mod view;
 
+use crate::cache;
 use crate::config::Config;
 use crate::github::{Client, Fetcher, GithubError, Graphql, make_ready};
 use crate::list::{Card, cards};
@@ -13,6 +14,7 @@ use base64::Engine;
 use chrono::{DateTime, Local, TimeDelta, Utc};
 use crossterm::event::{self, Event as TermEvent, KeyEventKind};
 use std::io::Write;
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -48,15 +50,27 @@ pub fn osc52(text: &str) -> String {
     )
 }
 
-fn refresh(fetcher: &mut Fetcher, api: &dyn Graphql, cfg: &Config) -> Event {
+fn refresh(
+    fetcher: &mut Fetcher,
+    api: &dyn Graphql,
+    cfg: &Config,
+    cache_file: Option<&Path>,
+) -> Event {
     match fetcher.fetch(api, cfg) {
-        Ok(f) => Event::Loaded {
-            pause_until: f
-                .rate_limit
-                .filter(|r| r.remaining < LOW_BUDGET)
-                .map(|r| r.reset_at),
-            result: Ok(cards(f.prs, cfg)),
-        },
+        Ok(f) => {
+            if let Some(path) = cache_file {
+                // Losing the cache only costs a slower next start, so a failed write is ignored.
+                let snap = cache::Snapshot::new(cache::cache_key(cfg), Utc::now(), f.prs.clone());
+                let _ = cache::save(path, &snap);
+            }
+            Event::Loaded {
+                pause_until: f
+                    .rate_limit
+                    .filter(|r| r.remaining < LOW_BUDGET)
+                    .map(|r| r.reset_at),
+                result: Ok(cards(f.prs, cfg)),
+            }
+        }
         Err(e) => Event::Loaded {
             pause_until: match &e {
                 GithubError::RateLimited { until } => {
@@ -71,7 +85,13 @@ fn refresh(fetcher: &mut Fetcher, api: &dyn Graphql, cfg: &Config) -> Event {
 
 /// Serves requests until the sending side closes. Queued refreshes are
 /// collapsed into one, so key mashing never multiplies API calls.
-pub fn worker(api: &dyn Graphql, cfg: &Config, rx: Receiver<Request>, tx: Sender<Event>) {
+pub fn worker(
+    api: &dyn Graphql,
+    cfg: &Config,
+    cache_file: Option<&Path>,
+    rx: Receiver<Request>,
+    tx: Sender<Event>,
+) {
     let mut fetcher = Fetcher::default();
     let bot = cfg.bot.as_ref();
     while let Ok(first) = rx.recv() {
@@ -97,7 +117,11 @@ pub fn worker(api: &dyn Graphql, cfg: &Config, rx: Receiver<Request>, tx: Sender
                 }
             }
         }
-        if needs_refresh && tx.send(refresh(&mut fetcher, api, cfg)).is_err() {
+        if needs_refresh
+            && tx
+                .send(refresh(&mut fetcher, api, cfg, cache_file))
+                .is_err()
+        {
             return;
         }
     }
@@ -108,9 +132,16 @@ pub fn run(cfg: Config, client: Client) -> std::io::Result<()> {
     let (req_tx, req_rx) = mpsc::channel();
     let (ev_tx, ev_rx) = mpsc::channel();
     let worker_cfg = cfg.clone();
-    std::thread::spawn(move || worker(&client, &worker_cfg, req_rx, ev_tx));
+    let cache_file = cache::default_path();
+    let cached = cache_file
+        .as_deref()
+        .and_then(|p| cache::load(p, &cache::cache_key(&cfg)));
+    std::thread::spawn(move || worker(&client, &worker_cfg, cache_file.as_deref(), req_rx, ev_tx));
 
     let mut app = App::new(&cfg);
+    if let Some(snap) = cached {
+        app.on_cached(cards(snap.prs, &cfg), snap.fetched_at.with_timezone(&Local));
+    }
     let interval = Duration::from_secs(cfg.refresh_seconds);
     let mut in_flight = true;
     let mut last_sent = Instant::now();
@@ -202,7 +233,7 @@ mod tests {
             req_tx.send(r).unwrap();
         }
         drop(req_tx);
-        worker(api, &cfg(), req_rx, ev_tx);
+        worker(api, &cfg(), None, req_rx, ev_tx);
         ev_rx.try_iter().collect()
     }
 
@@ -211,6 +242,39 @@ mod tests {
             .iter()
             .filter(|e| matches!(e, Event::Loaded { .. }))
             .count()
+    }
+
+    fn cache_file(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("prstat-worker-{name}-{nanos}/cache.json"))
+    }
+
+    #[test]
+    fn worker_saves_cache_after_a_good_refresh() {
+        let path = cache_file("good");
+        let api = FakeApi::ok(&[PAGE]);
+        let (req_tx, req_rx) = mpsc::channel();
+        let (ev_tx, _ev_rx) = mpsc::channel();
+        req_tx.send(Request::Refresh).unwrap();
+        drop(req_tx);
+        worker(&api, &cfg(), Some(&path), req_rx, ev_tx);
+        let snap = crate::cache::load(&path, &crate::cache::cache_key(&cfg())).unwrap();
+        assert_eq!(snap.prs.len(), 2);
+    }
+
+    #[test]
+    fn worker_leaves_cache_alone_after_a_failed_refresh() {
+        let path = cache_file("bad");
+        let api = FakeApi::new(vec![Err(GithubError::Unauthorized)]);
+        let (req_tx, req_rx) = mpsc::channel();
+        let (ev_tx, _ev_rx) = mpsc::channel();
+        req_tx.send(Request::Refresh).unwrap();
+        drop(req_tx);
+        worker(&api, &cfg(), Some(&path), req_rx, ev_tx);
+        assert!(!path.exists());
     }
 
     #[test]

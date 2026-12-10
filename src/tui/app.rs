@@ -187,6 +187,12 @@ impl App {
         }
     }
 
+    /// Shows PRs from the on-disk cache while the first refresh is still running.
+    pub fn on_cached(&mut self, cards: Vec<Card>, fetched_at: DateTime<Local>) {
+        self.on_loaded(Ok(cards), fetched_at);
+        self.loading = true;
+    }
+
     pub fn on_action_done(&mut self, result: Result<String, String>) {
         match result {
             Ok(m) => self.message = Some(m),
@@ -429,6 +435,17 @@ mod tests {
         app.on_loaded(Ok(vec![card(9, "Nine", Column::Lfr, vec![])]), now());
         assert!(app.error.is_none());
         assert_eq!(app.last_refresh, Some(now()));
+    }
+
+    #[test]
+    fn cached_cards_show_while_still_loading() {
+        let mut app = App::new(&cfg());
+        let then = Local.with_ymd_and_hms(2026, 12, 9, 17, 30, 0).unwrap();
+        app.on_cached(vec![card(1, "One", Column::Lfr, vec![])], then);
+        assert!(app.loading);
+        assert_eq!(app.last_refresh, Some(then));
+        assert_eq!(app.cards.iter().map(Vec::len).sum::<usize>(), 1);
+        assert_eq!(app.columns[app.col], Column::SelfReview);
     }
 
     #[test]

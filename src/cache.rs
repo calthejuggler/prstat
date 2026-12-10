@@ -1,0 +1,174 @@
+//! The last fetched PRs, kept on disk so the board isn't empty while the
+//! first refresh runs.
+//!
+//! The raw PRs are stored, not the columns, so a change to the bot settings
+//! applies as soon as the board opens. The cache is keyed on where prstat
+//! looks (`repos` and `api_url`); after changing those it is ignored until the
+//! next fetch replaces it. It holds PR titles and comment text, so it is
+//! written readable by the user only.
+
+use crate::config::{Config, RepoSpec};
+use crate::model::PullRequest;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Bumped whenever the stored shape changes; older files are ignored.
+pub const VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub version: u32,
+    pub key: String,
+    pub fetched_at: DateTime<Utc>,
+    pub prs: Vec<PullRequest>,
+}
+
+impl Snapshot {
+    pub fn new(key: String, fetched_at: DateTime<Utc>, prs: Vec<PullRequest>) -> Snapshot {
+        Snapshot {
+            version: VERSION,
+            key,
+            fetched_at,
+            prs,
+        }
+    }
+}
+
+/// `$XDG_CACHE_HOME/prstat/cache.json`, else `~/.cache/prstat/cache.json`.
+pub fn cache_path(xdg_cache_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    xdg_cache_home
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| Path::new(h).join(".cache")))
+        .map(|dir| dir.join("prstat/cache.json"))
+}
+
+/// [`cache_path`] from the environment.
+pub fn default_path() -> Option<PathBuf> {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    cache_path(env("XDG_CACHE_HOME").as_deref(), env("HOME").as_deref())
+}
+
+/// Identifies which PRs a cache holds: the search scope, not the bot settings.
+pub fn cache_key(cfg: &Config) -> String {
+    let repos: Vec<String> = cfg
+        .repos
+        .iter()
+        .map(|r| match r {
+            RepoSpec::Repo { owner, name } => format!("{owner}/{name}"),
+            RepoSpec::Owner(o) => format!("{o}/*"),
+        })
+        .collect();
+    format!("{} {}", cfg.api_url, repos.join(","))
+}
+
+/// The cached snapshot for `key`, or `None` if there is no usable one.
+pub fn load(path: &Path, key: &str) -> Option<Snapshot> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let snap: Snapshot = serde_json::from_str(&text).ok()?;
+    (snap.version == VERSION && snap.key == key).then_some(snap)
+}
+
+/// Writes atomically (temp file, then rename) with owner-only permissions.
+pub fn save(path: &Path, snap: &Snapshot) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let tmp = path.with_extension("json.tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&tmp)?;
+    let mut w = io::BufWriter::new(file);
+    serde_json::to_writer(&mut w, snap)?;
+    io::Write::flush(&mut w)?;
+    std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::model::testutil::{at, pr};
+    use std::path::PathBuf;
+
+    fn temp_file(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!("prstat-cache-test-{name}-{nanos}"))
+            .join("prstat/cache.json")
+    }
+
+    fn snapshot(key: &str) -> Snapshot {
+        Snapshot::new(key.into(), at(5), vec![pr()])
+    }
+
+    #[test]
+    fn path_prefers_xdg_cache_home() {
+        assert_eq!(
+            cache_path(Some("/xdg"), Some("/home/u")),
+            Some(PathBuf::from("/xdg/prstat/cache.json"))
+        );
+        assert_eq!(
+            cache_path(None, Some("/home/u")),
+            Some(PathBuf::from("/home/u/.cache/prstat/cache.json"))
+        );
+        assert_eq!(cache_path(None, None), None);
+    }
+
+    #[test]
+    fn round_trips() {
+        let path = temp_file("round");
+        save(&path, &snapshot("k")).unwrap();
+        let loaded = load(&path, "k").unwrap();
+        assert_eq!(loaded.prs, vec![pr()]);
+        assert_eq!(loaded.fetched_at, at(5));
+    }
+
+    #[test]
+    fn other_key_is_ignored() {
+        let path = temp_file("key");
+        save(&path, &snapshot("k")).unwrap();
+        assert!(load(&path, "other").is_none());
+    }
+
+    #[test]
+    fn missing_corrupt_or_old_files_are_ignored() {
+        let path = temp_file("bad");
+        assert!(load(&path, "k").is_none());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{not json").unwrap();
+        assert!(load(&path, "k").is_none());
+        let mut old = snapshot("k");
+        old.version = VERSION + 1;
+        std::fs::write(&path, serde_json::to_string(&old).unwrap()).unwrap();
+        assert!(load(&path, "k").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_file("perm");
+        save(&path, &snapshot("k")).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn key_depends_on_where_we_look_not_the_bot() {
+        let a = Config::from_toml(r#"repos = ["a/b"]"#).unwrap();
+        let b = Config::from_toml("repos = [\"a/b\"]\n[bot]\nlogin = \"x\"").unwrap();
+        let c = Config::from_toml(r#"repos = ["a/c"]"#).unwrap();
+        assert_eq!(cache_key(&a), cache_key(&b));
+        assert_ne!(cache_key(&a), cache_key(&c));
+        assert_ne!(cache_key(&a), cache_key(&Config::default()));
+    }
+}

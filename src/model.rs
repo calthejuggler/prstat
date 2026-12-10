@@ -1,16 +1,17 @@
 //! Plain data for one fetched pull request. No behaviour lives here.
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 /// Who wrote something. `is_bot_account` is GitHub's own notion (GraphQL
 /// `__typename == "Bot"`), separate from the configured bot reviewer.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Actor {
     pub login: String,
     pub is_bot_account: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReviewState {
     Approved,
     ChangesRequested,
@@ -19,7 +20,7 @@ pub enum ReviewState {
     Pending,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Review {
     pub author: Option<Actor>,
     pub state: ReviewState,
@@ -27,7 +28,7 @@ pub struct Review {
 }
 
 /// A review thread. `author` is the author of its first comment.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Thread {
     pub is_resolved: bool,
     pub is_outdated: bool,
@@ -35,7 +36,7 @@ pub struct Thread {
 }
 
 /// A top-level PR conversation comment.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Comment {
     pub author: Option<Actor>,
     pub body: String,
@@ -43,7 +44,7 @@ pub struct Comment {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PullRequest {
     /// GraphQL node id.
     pub id: String,
