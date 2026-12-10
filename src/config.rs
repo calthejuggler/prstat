@@ -164,6 +164,28 @@ impl Config {
                 "`refresh_seconds` must be at least {MIN_REFRESH_SECONDS}, to stay clear of GitHub's rate limits"
             ));
         }
+        if let Some(b) = &raw.bot {
+            let fields = [
+                ("login", Some(&b.login)),
+                ("name", b.name.as_ref()),
+                ("status_marker", b.status_marker.as_ref()),
+                ("status_submitted", b.status_submitted.as_ref()),
+                ("question_marker", b.question_marker.as_ref()),
+            ];
+            // An empty marker would match every comment.
+            if let Some((key, _)) = fields
+                .iter()
+                .find(|(_, v)| v.is_some_and(|v| v.trim().is_empty()))
+            {
+                return Err(format!("[bot] `{key}` is empty"));
+            }
+            if b.status_submitted.is_some() && b.status_marker.is_none() {
+                return Err(
+                    "[bot] has `status_submitted` but no `status_marker`: set the text that marks the bot's status comment"
+                        .into(),
+                );
+            }
+        }
         if let Some(b) = &raw.bot
             && b.status_marker.is_some()
             && b.status_submitted.is_none()
@@ -283,6 +305,34 @@ ignore = ["coderabbitai"]
         };
         assert_eq!(e.to_string(), "could not read /x/config.toml");
         assert_eq!(std::error::Error::source(&e).unwrap().to_string(), "boom");
+    }
+
+    #[test]
+    fn bot_strings_must_not_be_empty() {
+        for (key, toml) in [
+            ("login", "[bot]\nlogin = \"\""),
+            (
+                "question_marker",
+                "[bot]\nlogin = \"b\"\nquestion_marker = \"\"",
+            ),
+            (
+                "status_marker",
+                "[bot]\nlogin = \"b\"\nstatus_marker = \"  \"\nstatus_submitted = \"x\"",
+            ),
+            (
+                "status_submitted",
+                "[bot]\nlogin = \"b\"\nstatus_marker = \"m\"\nstatus_submitted = \"\"",
+            ),
+        ] {
+            let e = Config::from_toml(toml).unwrap_err();
+            assert!(e.contains(key), "{key}: {e}");
+        }
+    }
+
+    #[test]
+    fn status_submitted_needs_status_marker() {
+        let e = Config::from_toml("[bot]\nlogin = \"b\"\nstatus_submitted = \"x\"").unwrap_err();
+        assert!(e.contains("status_marker"), "{e}");
     }
 
     #[test]

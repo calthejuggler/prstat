@@ -86,7 +86,7 @@ pub fn render_text(cards: &[Card], cfg: &Config) -> String {
 struct JsonRow<'a> {
     repo: &'a str,
     number: u64,
-    title: &'a str,
+    title: String,
     url: &'a str,
     column: &'static str,
     reasons: Vec<String>,
@@ -94,7 +94,8 @@ struct JsonRow<'a> {
     stale_review: bool,
 }
 
-/// JSON array of every card, in column order and newest first within a column.
+/// JSON array of every card, with the same characters stripped from text as
+/// [`render_text`] (serde_json only escapes C0 controls), in column order and newest first within a column.
 pub fn render_json(cards: &[Card]) -> String {
     let rows: Vec<JsonRow> = Column::ALL
         .into_iter()
@@ -102,10 +103,10 @@ pub fn render_json(cards: &[Card]) -> String {
         .map(|c| JsonRow {
             repo: &c.pr.repo,
             number: c.pr.number,
-            title: &c.pr.title,
+            title: printable(&c.pr.title),
             url: &c.pr.url,
             column: c.class.column.key(),
-            reasons: reason_strings(c),
+            reasons: reason_strings(c).iter().map(|r| printable(r)).collect(),
             open_questions: c.class.open_questions,
             stale_review: c.class.stale_review,
         })
@@ -155,6 +156,16 @@ mod tests {
         );
         b.class.open_questions = 1;
         vec![a, b]
+    }
+
+    #[test]
+    fn json_strips_controls_serde_leaves_raw() {
+        // serde_json escapes C0 controls but writes C1 controls, DEL and
+        // bidi overrides as-is, and terminals act on some of them.
+        let mut c = card(1, "x", Column::Lfr, vec![]);
+        c.pr.title = "a\u{9b}2J\u{7f}\u{202e}b".into();
+        let out = render_json(&[c]);
+        assert!(out.contains("\"title\": \"a2Jb\""), "{out}");
     }
 
     #[test]
