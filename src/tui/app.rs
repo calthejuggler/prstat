@@ -10,7 +10,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
     Normal,
-    ConfirmReady,
+    /// Asking whether to make this PR ready. It is a copy taken when `r` was
+    /// pressed, so a refresh meanwhile can't change which PR is acted on.
+    ConfirmReady(Box<PullRequest>),
     Help,
 }
 
@@ -36,14 +38,17 @@ pub struct App {
     pub mode: Mode,
     pub loading: bool,
     pub last_refresh: Option<DateTime<Local>>,
+    /// Why the last refresh failed; cleared by the next good one.
     pub error: Option<String>,
+    /// Why the last `r` failed; cleared by the next key, not by a refresh.
+    pub action_error: Option<String>,
     /// Transient note, cleared by the next key.
     pub message: Option<String>,
+    /// PRs the last refresh couldn't see (SSO).
+    pub hidden: usize,
     pub bot_name: Option<String>,
     /// Automatic refresh is held off until then (rate limiting).
     pub paused_until: Option<DateTime<Local>>,
-    /// The PR the confirmation prompt is asking about.
-    pub confirming: Option<Box<PullRequest>>,
 }
 
 impl App {
@@ -58,10 +63,11 @@ impl App {
             loading: true,
             last_refresh: None,
             error: None,
+            action_error: None,
             message: None,
+            hidden: 0,
             bot_name: cfg.bot.as_ref().map(|b| b.name.clone()),
             paused_until: None,
-            confirming: None,
         }
     }
 
@@ -92,23 +98,25 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Action::Quit;
         }
-        match self.mode {
-            Mode::Help => {
-                self.mode = Mode::Normal;
-                Action::None
+        // Ctrl and Alt combinations aren't bindings; Shift is how R arrives.
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Action::None;
+        }
+        match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::Help => Action::None,
+            // Enter, not y: y copies, so r then y out of habit must not
+            // notify anyone.
+            Mode::ConfirmReady(pr) if key.code == KeyCode::Enter => {
+                self.loading = true;
+                Action::MakeReady(pr)
             }
-            Mode::ConfirmReady => {
-                self.mode = Mode::Normal;
-                match (key.code, self.confirming.take()) {
-                    (KeyCode::Char('y'), Some(pr)) => {
-                        self.loading = true;
-                        Action::MakeReady(pr)
-                    }
-                    _ => Action::None,
-                }
-            }
+            Mode::ConfirmReady(_) => Action::None,
             Mode::Normal => {
                 self.message = None;
+                self.action_error = None;
                 self.normal_key(key)
             }
         }
@@ -138,8 +146,7 @@ impl App {
             }
             KeyCode::Char('r') => {
                 if let Some(card) = self.selected() {
-                    self.confirming = Some(Box::new(card.pr.clone()));
-                    self.mode = Mode::ConfirmReady;
+                    self.mode = Mode::ConfirmReady(Box::new(card.pr.clone()));
                 }
             }
             KeyCode::Char('R') => {
@@ -196,10 +203,7 @@ impl App {
     pub fn on_action_done(&mut self, result: Result<String, String>) {
         match result {
             Ok(m) => self.message = Some(m),
-            Err(e) => {
-                self.error = Some(e);
-                self.loading = false;
-            }
+            Err(e) => self.action_error = Some(e),
         }
     }
 }
@@ -337,12 +341,12 @@ mod tests {
     fn ready_requires_confirmation() {
         let mut app = loaded();
         assert_eq!(app.on_key(key('r')), Action::None);
-        assert_eq!(app.mode, Mode::ConfirmReady);
+        assert!(matches!(&app.mode, Mode::ConfirmReady(p) if p.number == 1));
         assert_eq!(app.on_key(key('n')), Action::None);
         assert_eq!(app.mode, Mode::Normal);
         assert!(!app.loading);
         app.on_key(key('r'));
-        assert!(matches!(app.on_key(key('y')), Action::MakeReady(p) if p.number == 1));
+        assert!(matches!(app.on_key(code(KeyCode::Enter)), Action::MakeReady(p) if p.number == 1));
         assert_eq!(app.mode, Mode::Normal);
         assert!(app.loading);
     }
@@ -354,9 +358,9 @@ mod tests {
         assert_eq!(selected(&app), 3);
         app.on_key(key('r'));
         app.on_loaded(Ok(vec![card(1, "One", Column::SelfReview, vec![])]), now());
-        assert_eq!(app.confirming.as_ref().unwrap().number, 3);
-        assert!(matches!(app.on_key(key('y')), Action::MakeReady(p) if p.number == 3));
-        assert!(app.confirming.is_none());
+        assert!(matches!(&app.mode, Mode::ConfirmReady(p) if p.number == 3));
+        assert!(matches!(app.on_key(code(KeyCode::Enter)), Action::MakeReady(p) if p.number == 3));
+        assert_eq!(app.mode, Mode::Normal);
     }
 
     #[test]
@@ -453,9 +457,55 @@ mod tests {
         let mut app = loaded();
         app.on_action_done(Ok("requested review-bot".into()));
         assert_eq!(app.message.as_deref(), Some("requested review-bot"));
-        app.loading = true;
         app.on_action_done(Err("GitHub API error: nope".into()));
-        assert_eq!(app.error.as_deref(), Some("GitHub API error: nope"));
-        assert!(!app.loading);
+        assert_eq!(app.action_error.as_deref(), Some("GitHub API error: nope"));
+    }
+
+    #[test]
+    fn action_error_survives_the_refresh_after_it() {
+        let mut app = loaded();
+        app.on_action_done(Err("GitHub API error: nope".into()));
+        app.on_loaded(Ok(vec![card(9, "Nine", Column::Lfr, vec![])]), now());
+        assert_eq!(app.action_error.as_deref(), Some("GitHub API error: nope"));
+        app.on_key(key('j'));
+        assert!(app.action_error.is_none(), "cleared by the next key");
+    }
+
+    #[test]
+    fn modified_keys_do_nothing() {
+        let mut app = loaded();
+        for m in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            for c in "qrRy".chars() {
+                assert_eq!(
+                    app.on_key(KeyEvent::new(KeyCode::Char(c), m)),
+                    Action::None,
+                    "{m:?}+{c}"
+                );
+                assert_eq!(app.mode, Mode::Normal);
+            }
+        }
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(app.on_key(ctrl_c), Action::Quit);
+    }
+
+    #[test]
+    fn shifted_keys_still_work() {
+        let mut app = loaded();
+        let shift_r = KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT);
+        assert_eq!(app.on_key(shift_r), Action::Refresh);
+    }
+
+    #[test]
+    fn confirm_needs_enter_not_y() {
+        // y is the copy key, so r then y out of habit must not notify anyone.
+        let mut app = loaded();
+        app.on_key(key('r'));
+        assert_eq!(app.on_key(key('y')), Action::None);
+        assert_eq!(app.mode, Mode::Normal);
+        app.on_key(key('r'));
+        assert!(matches!(
+            app.on_key(code(KeyCode::Enter)),
+            Action::MakeReady(_)
+        ));
     }
 }

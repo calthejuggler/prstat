@@ -1,6 +1,7 @@
 //! Drawing the board.
 
 use crate::list::Card;
+use crate::model::PullRequest;
 use crate::tui::app::{App, Mode};
 use crate::tui::theme::{
     self, BASE_BG, ERROR_FG, HINT_FG, INVERSE_FG, MUTED_FG, QUESTION_BG, SELECTED_BG, STALE_FG,
@@ -103,8 +104,8 @@ pub fn render(app: &App, frame: &mut Frame, now: DateTime<Utc>) {
         hint,
     );
 
-    match app.mode {
-        Mode::ConfirmReady => render_confirm(app, frame, area),
+    match &app.mode {
+        Mode::ConfirmReady(pr) => render_confirm(app, pr, frame, area),
         Mode::Help => render_help(frame, area),
         Mode::Normal => {}
     }
@@ -223,15 +224,21 @@ fn render_status(app: &App, frame: &mut Frame, rect: Rect, start: usize, visible
     if let Some(t) = app.paused_until {
         parts.push(format!("auto-refresh paused until {}", t.format("%H:%M")));
     }
+    match app.hidden {
+        0 => {}
+        1 => parts.push("1 PR hidden (no access, check SSO)".into()),
+        n => parts.push(format!("{n} PRs hidden (no access, check SSO)")),
+    }
     if let Some(m) = &app.message {
         parts.push(m.clone());
     }
     let mut spans = Vec::new();
-    if let Some(e) = &app.error {
+    for e in [&app.action_error, &app.error].into_iter().flatten() {
         spans.push(Span::styled(e.clone(), Style::new().fg(ERROR_FG)));
-        if !parts.is_empty() {
-            spans.push(Span::raw(" · "));
-        }
+        spans.push(Span::raw(" · "));
+    }
+    if parts.is_empty() {
+        spans.pop();
     }
     spans.push(Span::raw(parts.join(" · ")));
 
@@ -260,12 +267,11 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
     }
 }
 
-fn render_confirm(app: &App, frame: &mut Frame, area: Rect) {
-    let Some(pr) = &app.confirming else { return };
+fn render_confirm(app: &App, pr: &PullRequest, frame: &mut Frame, area: Rect) {
     let target = format!("{}#{}", pr.repo, pr.number);
     let text = match &app.bot_name {
-        Some(bot) => format!("Mark {target} ready and request {bot}? (y/n)"),
-        None => format!("Mark {target} ready for review? (y/n)"),
+        Some(bot) => format!("Mark {target} ready and request {bot}? Enter: yes, Esc: no"),
+        None => format!("Mark {target} ready for review? Enter: yes, Esc: no"),
     };
     let width = u16::try_from(text.chars().count() + 4).unwrap_or(u16::MAX);
     let r = centered(area, width, 3);
@@ -459,12 +465,24 @@ mod tests {
         app.on_key(crossterm::event::KeyEvent::from(
             crossterm::event::KeyCode::Char('r'),
         ));
-        assert_eq!(app.mode, Mode::ConfirmReady);
+        assert!(matches!(app.mode, Mode::ConfirmReady(_)));
         let s = draw(&app, 140, 20);
         assert!(
-            s.contains("Mark o/r#1 ready and request review-bot? (y/n)"),
+            s.contains("Mark o/r#1 ready and request review-bot? Enter: yes, Esc: no"),
             "{s}"
         );
+    }
+
+    #[test]
+    fn status_shows_hidden_prs_and_action_errors() {
+        let mut app = sample();
+        app.hidden = 2;
+        app.action_error = Some("GitHub API error: nope".into());
+        let s = draw(&app, 140, 20);
+        assert!(s.contains("GitHub API error: nope"), "{s}");
+        assert!(s.contains("2 PRs hidden (no access, check SSO)"), "{s}");
+        app.hidden = 1;
+        assert!(draw(&app, 140, 20).contains("1 PR hidden (no access, check SSO)"));
     }
 
     #[test]
@@ -491,7 +509,7 @@ mod tests {
             help.mode = Mode::Help;
             let _ = draw(&help, w, h);
             let mut confirm = sample();
-            confirm.mode = Mode::ConfirmReady;
+            confirm.mode = Mode::ConfirmReady(Box::new(crate::model::testutil::pr()));
             let _ = draw(&confirm, w, h);
         }
         assert!(draw(&sample(), 20, 5).contains("terminal too small"));

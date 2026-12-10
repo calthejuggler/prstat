@@ -71,7 +71,8 @@ pub struct BotConfig {
 pub enum ConfigError {
     #[error("config file not found: {}\n\n{EXAMPLE}", .tried.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "))]
     NotFound { tried: Vec<PathBuf> },
-    #[error("could not read {}: {source}", .path.display())]
+    // The IO error is the source, which error reports print on their own line.
+    #[error("could not read {}", .path.display())]
     Read { path: PathBuf, source: io::Error },
     #[error("invalid config {}: {message}\n\n{EXAMPLE}", .path.display())]
     Invalid { path: PathBuf, message: String },
@@ -148,6 +149,13 @@ impl Config {
                 "[bot] has `status_marker` but no `status_submitted`: set the headline text that means the review is complete"
                     .into(),
             );
+        }
+        if let Some(url) = &raw.api_url
+            && !url.starts_with("https://")
+        {
+            return Err(format!(
+                "`api_url` must start with https://, so the token isn't sent in the clear (got {url:?})"
+            ));
         }
         let bot = raw.bot.map(|b| BotConfig {
             name: b.name.unwrap_or_else(|| b.login.clone()),
@@ -247,6 +255,23 @@ question_marker = "<!-- review-bot:question"
 [reviewers]
 ignore = ["coderabbitai"]
 "#;
+
+    #[test]
+    fn read_error_names_the_file_once() {
+        let e = ConfigError::Read {
+            path: "/x/config.toml".into(),
+            source: io::Error::other("boom"),
+        };
+        assert_eq!(e.to_string(), "could not read /x/config.toml");
+        assert_eq!(std::error::Error::source(&e).unwrap().to_string(), "boom");
+    }
+
+    #[test]
+    fn api_url_must_be_https() {
+        let e = Config::from_toml(r#"api_url = "http://ghe.example.com/api/graphql""#).unwrap_err();
+        assert!(e.contains("https"), "{e}");
+        assert!(Config::from_toml(r#"api_url = "https://ghe.example.com/api/graphql""#).is_ok());
+    }
 
     #[test]
     fn parses_full() {

@@ -297,6 +297,9 @@ pub struct Fetched {
     pub prs: Vec<PullRequest>,
     /// From the last search page; `None` if GitHub did not report it.
     pub rate_limit: Option<RateLimit>,
+    /// Results GitHub withheld, usually PRs in an organization whose SSO the
+    /// token isn't authorized for.
+    pub hidden: usize,
 }
 
 /// Fetches repeatedly, remembering how many PRs the last fetch found so the
@@ -326,6 +329,7 @@ impl Fetcher {
         let mut prs = Vec::new();
         let mut seen = HashSet::new();
         let mut rate_limit = None;
+        let mut hidden = 0;
         let mut after: Option<String> = None;
         loop {
             let vars = json!({ "q": q, "first": first, "after": after, "comments": comments });
@@ -337,7 +341,11 @@ impl Fetcher {
             let mut returned = 0;
             for node in search.nodes {
                 returned += 1;
-                // Items we can't read (another org's SSO, say) come back empty.
+                // Items we can't read (another org's SSO, say) come back null.
+                if node.is_null() {
+                    hidden += 1;
+                    continue;
+                }
                 if node.as_object().is_none_or(|o| o.is_empty()) {
                     continue;
                 }
@@ -360,7 +368,11 @@ impl Fetcher {
             first = left.clamp(1, FULL_PAGE);
         }
         self.expected = Some(prs.len() as u64);
-        Ok(Fetched { prs, rate_limit })
+        Ok(Fetched {
+            prs,
+            rate_limit,
+            hidden,
+        })
     }
 }
 
@@ -607,10 +619,10 @@ mod tests {
 
     #[test]
     fn api_error_propagates() {
-        let api = FakeApi::new(vec![Err(GithubError::Unauthorized)]);
+        let api = FakeApi::new(vec![Err(GithubError::Unauthorized { from: None })]);
         assert!(matches!(
             fetch_prs(&api, &cfg(r#"["a/b"]"#)),
-            Err(GithubError::Unauthorized)
+            Err(GithubError::Unauthorized { from: None })
         ));
     }
 

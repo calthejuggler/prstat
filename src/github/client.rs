@@ -9,10 +9,12 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 #[derive(Debug, thiserror::Error)]
 pub enum GithubError {
-    #[error("no GitHub token: set GH_TOKEN or GITHUB_TOKEN, or log in with `gh auth login`")]
-    NoToken,
-    #[error("GitHub rejected the token (HTTP 401)")]
-    Unauthorized,
+    /// No token anywhere; the text says where to put one.
+    #[error("no GitHub token: {0}")]
+    NoToken(String),
+    /// `from` names where the token came from, once known.
+    #[error("GitHub rejected the token{} (HTTP 401){}", from_text(.from), fix_text(.from))]
+    Unauthorized { from: Option<String> },
     #[error("rate limited by GitHub{}", until_text(.until))]
     RateLimited { until: Option<DateTime<Utc>> },
     #[error("network error: {0}")]
@@ -21,6 +23,20 @@ pub enum GithubError {
     Api(String),
     #[error("unexpected response: {0}")]
     Decode(String),
+}
+
+fn from_text(from: &Option<String>) -> String {
+    from.as_ref()
+        .map(|f| format!(" from {f}"))
+        .unwrap_or_default()
+}
+
+fn fix_text(from: &Option<String>) -> &'static str {
+    match from.as_deref() {
+        None => "",
+        Some(f) if f.starts_with('`') => "; try `gh auth login`",
+        Some(_) => "; unset it to use `gh auth token` instead",
+    }
 }
 
 fn until_text(until: &Option<DateTime<Utc>>) -> String {
@@ -49,26 +65,74 @@ impl RateHeaders {
     }
 }
 
-/// The first non-empty token from `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth token`.
-pub fn token_from(
-    gh_token: Option<String>,
-    github_token: Option<String>,
-    gh_cli: impl FnOnce() -> Option<String>,
-) -> Result<String, GithubError> {
-    let clean = |t: Option<String>| t.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
-    clean(gh_token)
-        .or_else(|| clean(github_token))
-        .or_else(|| clean(gh_cli()))
-        .ok_or(GithubError::NoToken)
+/// A token and where it came from, for error messages.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Token {
+    pub value: String,
+    pub source: String,
 }
 
-pub fn resolve_token() -> Result<String, GithubError> {
+/// The first non-empty token from the given environment variables, in order,
+/// then from the `gh` CLI.
+pub fn token_from(
+    env: Vec<(&'static str, Option<String>)>,
+    gh_cli: impl FnOnce() -> Option<String>,
+) -> Result<Token, GithubError> {
+    let clean = |t: Option<String>| t.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    let names: Vec<&str> = env.iter().map(|(n, _)| *n).collect();
+    env.into_iter()
+        .find_map(|(name, v)| {
+            clean(v).map(|value| Token {
+                value,
+                source: name.into(),
+            })
+        })
+        .or_else(|| {
+            clean(gh_cli()).map(|value| Token {
+                value,
+                source: "`gh auth token`".into(),
+            })
+        })
+        .ok_or_else(|| {
+            GithubError::NoToken(format!(
+                "set {}, or log in with `gh auth login`",
+                names.join(" or ")
+            ))
+        })
+}
+
+/// The host to get a token for, or `None` for github.com.
+pub fn token_host(api_url: &str) -> Option<String> {
+    let rest = api_url.split_once("://").map_or(api_url, |(_, r)| r);
+    let host = rest.split(['/', ':']).next().unwrap_or_default();
+    (host != "api.github.com" && host != "github.com").then(|| host.to_string())
+}
+
+/// Where to look for a token for `host`: environment variables, then the
+/// arguments for `gh`. A github.com token is never sent to another host.
+pub fn token_sources(host: Option<&str>) -> (Vec<&'static str>, Vec<String>) {
+    match host {
+        None => (
+            vec!["GH_TOKEN", "GITHUB_TOKEN"],
+            vec!["auth".into(), "token".into()],
+        ),
+        Some(h) => (
+            vec!["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"],
+            vec!["auth".into(), "token".into(), "--hostname".into(), h.into()],
+        ),
+    }
+}
+
+/// A token for the GraphQL endpoint at `api_url`, from the environment or `gh`.
+pub fn resolve_token(api_url: &str) -> Result<Token, GithubError> {
+    let (vars, args) = token_sources(token_host(api_url).as_deref());
     token_from(
-        std::env::var("GH_TOKEN").ok(),
-        std::env::var("GITHUB_TOKEN").ok(),
+        vars.into_iter()
+            .map(|v| (v, std::env::var(v).ok()))
+            .collect(),
         || {
             let out = Command::new("gh")
-                .args(["auth", "token"])
+                .args(&args)
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
                 .output()
@@ -87,14 +151,19 @@ pub trait Graphql {
     fn graphql(&self, query: &str, variables: Value) -> Result<Value, GithubError>;
 }
 
+/// The real GitHub endpoint.
 pub struct Client {
     api_url: String,
-    token: String,
+    token: Token,
     agent: ureq::Agent,
 }
 
+/// Response bodies are read up to this size. ureq's default is 10 MB; a full
+/// page of PRs with long comment threads can come close.
+const MAX_BODY: u64 = 64 * 1024 * 1024;
+
 impl Client {
-    pub fn new(api_url: &str, token: String) -> Client {
+    pub fn new(api_url: &str, token: Token) -> Client {
         let tls = TlsConfig::builder()
             .provider(TlsProvider::Rustls)
             .root_certs(RootCerts::WebPki)
@@ -121,7 +190,7 @@ impl Graphql for Client {
         let mut resp = self
             .agent
             .post(&self.api_url)
-            .header("Authorization", &format!("bearer {}", self.token))
+            .header("Authorization", &format!("bearer {}", self.token.value))
             .header("User-Agent", "prstat")
             .send_json(json!({ "query": query, "variables": variables }))
             .map_err(|e| GithubError::Network(e.to_string()))?;
@@ -139,19 +208,22 @@ impl Graphql for Client {
         };
         let body = resp
             .body_mut()
+            .with_config()
+            .limit(MAX_BODY)
             .read_to_string()
             .map_err(|e| GithubError::Network(e.to_string()))?;
-        data_from_response(status, &headers, &body, Utc::now())
+        data_from_response(status, &headers, &body, Utc::now()).map_err(|e| match e {
+            GithubError::Unauthorized { from: None } => GithubError::Unauthorized {
+                from: Some(self.token.source.clone()),
+            },
+            e => e,
+        })
     }
 }
 
-/// [`data_from_response`] at the current time.
-pub fn data_from_body(
-    status: u16,
-    headers: &RateHeaders,
-    body: &str,
-) -> Result<Value, GithubError> {
-    data_from_response(status, headers, body, Utc::now())
+fn in_search_results(error: &Value) -> bool {
+    error["path"].get(0).and_then(Value::as_str) == Some("search")
+        && error["type"].as_str() != Some("RATE_LIMITED")
 }
 
 /// Turns an HTTP response into the `data` object or an error.
@@ -162,7 +234,7 @@ pub fn data_from_response(
     now: DateTime<Utc>,
 ) -> Result<Value, GithubError> {
     if status == 401 {
-        return Err(GithubError::Unauthorized);
+        return Err(GithubError::Unauthorized { from: None });
     }
     let parsed: Result<Value, _> = serde_json::from_str(body);
     if !(200..300).contains(&status) {
@@ -183,10 +255,14 @@ pub fn data_from_response(
         return Err(GithubError::Api(format!("HTTP {status}: {message}")));
     }
     let mut v = parsed.map_err(|e| GithubError::Decode(e.to_string()))?;
+    let has_data = v.get("data").is_some_and(|d| !d.is_null());
     if let Some(errors) = v
         .get("errors")
         .and_then(Value::as_array)
         .filter(|e| !e.is_empty())
+        // Errors about single search results (a PR in an org whose SSO the
+        // token isn't authorized for) null that result and leave the rest.
+        .filter(|e| !(has_data && e.iter().all(in_search_results)))
     {
         if errors
             .iter()
@@ -217,29 +293,116 @@ pub fn data_from_response(
 mod tests {
     use super::*;
 
+    fn data_from_body(
+        status: u16,
+        headers: &RateHeaders,
+        body: &str,
+    ) -> Result<Value, GithubError> {
+        data_from_response(status, headers, body, now())
+    }
+
+    fn env(gh: Option<&str>, github: Option<&str>) -> Vec<(&'static str, Option<String>)> {
+        vec![
+            ("GH_TOKEN", gh.map(String::from)),
+            ("GITHUB_TOKEN", github.map(String::from)),
+        ]
+    }
+
+    fn value(t: Result<Token, GithubError>) -> String {
+        t.unwrap().value
+    }
+
     #[test]
     fn token_precedence() {
         assert_eq!(
-            token_from(Some("a".into()), Some("b".into()), || Some("c".into())).unwrap(),
+            value(token_from(env(Some("a"), Some("b")), || Some("c".into()))),
             "a"
         );
         assert_eq!(
-            token_from(None, Some("b".into()), || Some("c".into())).unwrap(),
+            value(token_from(env(None, Some("b")), || Some("c".into()))),
             "b"
         );
-        assert_eq!(token_from(None, None, || Some("c\n".into())).unwrap(), "c");
         assert_eq!(
-            token_from(Some("".into()), None, || Some("c".into())).unwrap(),
+            value(token_from(env(None, None), || Some("c\n".into()))),
+            "c"
+        );
+        assert_eq!(
+            value(token_from(env(Some(""), None), || Some("c".into()))),
             "c"
         );
         assert!(matches!(
-            token_from(None, None, || None),
-            Err(GithubError::NoToken)
+            token_from(env(None, None), || None),
+            Err(GithubError::NoToken(_))
         ));
         assert!(matches!(
-            token_from(None, None, || Some("  \n".into())),
-            Err(GithubError::NoToken)
+            token_from(env(None, None), || Some("  \n".into())),
+            Err(GithubError::NoToken(_))
         ));
+    }
+
+    #[test]
+    fn token_remembers_where_it_came_from() {
+        assert_eq!(
+            token_from(env(None, Some("b")), || None).unwrap().source,
+            "GITHUB_TOKEN"
+        );
+        assert_eq!(
+            token_from(env(None, None), || Some("c".into()))
+                .unwrap()
+                .source,
+            "`gh auth token`"
+        );
+    }
+
+    #[test]
+    fn rejected_env_token_says_where_it_came_from_and_what_to_do() {
+        let e = GithubError::Unauthorized {
+            from: Some("GH_TOKEN".into()),
+        };
+        assert_eq!(
+            e.to_string(),
+            "GitHub rejected the token from GH_TOKEN (HTTP 401); unset it to use `gh auth token` instead"
+        );
+        let e = GithubError::Unauthorized {
+            from: Some("`gh auth token`".into()),
+        };
+        assert_eq!(
+            e.to_string(),
+            "GitHub rejected the token from `gh auth token` (HTTP 401); try `gh auth login`"
+        );
+    }
+
+    #[test]
+    fn enterprise_hosts_never_get_a_github_com_token() {
+        assert_eq!(token_host("https://api.github.com/graphql"), None);
+        assert_eq!(
+            token_host("https://ghe.example.com/api/graphql").as_deref(),
+            Some("ghe.example.com")
+        );
+        let (vars, args) = token_sources(Some("ghe.example.com"));
+        assert_eq!(vars, ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]);
+        assert_eq!(args, ["auth", "token", "--hostname", "ghe.example.com"]);
+        let (vars, args) = token_sources(None);
+        assert_eq!(vars, ["GH_TOKEN", "GITHUB_TOKEN"]);
+        assert_eq!(args, ["auth", "token"]);
+    }
+
+    #[test]
+    fn errors_on_some_search_results_keep_the_rest() {
+        // A PR in an org whose SSO the token isn't authorized for comes back
+        // as null with an error pointing at it; the other PRs still count.
+        let body = r#"{"data":{"search":{"nodes":[{"id":"a"},null]}},
+            "errors":[{"type":"FORBIDDEN","path":["search","nodes",1],"message":"SAML"}]}"#;
+        let d = data_from_body(200, &RateHeaders::default(), body).unwrap();
+        assert_eq!(d["search"]["nodes"][0]["id"], "a");
+    }
+
+    #[test]
+    fn errors_elsewhere_still_fail() {
+        let body = r#"{"data":{"markPullRequestReadyForReview":null},
+            "errors":[{"path":["markPullRequestReadyForReview"],"message":"nope"}]}"#;
+        let e = data_from_body(200, &RateHeaders::default(), body).unwrap_err();
+        assert!(matches!(e, GithubError::Api(m) if m == "nope"));
     }
 
     #[test]
@@ -265,7 +428,7 @@ mod tests {
     fn body_401() {
         assert!(matches!(
             data_from_body(401, &RateHeaders::default(), "{}"),
-            Err(GithubError::Unauthorized)
+            Err(GithubError::Unauthorized { from: None })
         ));
     }
 

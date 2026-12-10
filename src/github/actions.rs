@@ -8,25 +8,35 @@ const MARK_READY: &str = "mutation($id:ID!){x:markPullRequestReadyForReview(inpu
 const USER_ID: &str = "query($login:String!){user(login:$login){id}}";
 const REQUEST: &str = "mutation($id:ID!,$users:[ID!]!){x:requestReviews(input:{pullRequestId:$id,userIds:$users,union:true}){clientMutationId}}";
 
+/// What [`make_ready`] changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Done {
+    pub marked_ready: bool,
+    pub requested: bool,
+}
+
 /// Marks `pr` ready for review if it is a draft, then requests `bot_login`
-/// as a reviewer unless it already is one. Stops at the first error.
+/// as a reviewer unless it already is one. Stops at the first error, which
+/// can come after the PR was marked ready.
 pub fn make_ready(
     api: &dyn Graphql,
     pr: &PullRequest,
     bot_login: Option<&str>,
-) -> Result<(), GithubError> {
+) -> Result<Done, GithubError> {
+    let mut done = Done::default();
     if pr.is_draft {
         api.graphql(MARK_READY, json!({ "id": pr.id }))?;
+        done.marked_ready = true;
     }
     let Some(login) = bot_login else {
-        return Ok(());
+        return Ok(done);
     };
     if pr
         .requested_reviewers
         .iter()
         .any(|r| r.eq_ignore_ascii_case(login))
     {
-        return Ok(());
+        return Ok(done);
     }
     let data = api.graphql(USER_ID, json!({ "login": login }))?;
     let Some(user_id) = data["user"]["id"].as_str().map(str::to_string) else {
@@ -36,7 +46,8 @@ pub fn make_ready(
         REQUEST,
         json!({ "id": pr.id, "users": [Value::String(user_id)] }),
     )?;
-    Ok(())
+    done.requested = true;
+    Ok(done)
 }
 
 #[cfg(test)]
@@ -59,7 +70,14 @@ mod tests {
     #[test]
     fn draft_with_bot_marks_ready_then_requests() {
         let api = FakeApi::ok(&[EMPTY, USER, EMPTY]);
-        make_ready(&api, &draft(), Some(BOT)).unwrap();
+        let done = make_ready(&api, &draft(), Some(BOT)).unwrap();
+        assert_eq!(
+            done,
+            Done {
+                marked_ready: true,
+                requested: true
+            }
+        );
         assert_eq!(api.call_count(), 3);
         assert!(api.call(0).0.contains("markPullRequestReadyForReview"));
         assert_eq!(api.call(0).1, json!({"id": "PR_1"}));
@@ -83,7 +101,14 @@ mod tests {
         let mut p = draft();
         p.requested_reviewers.push(BOT.into());
         let api = FakeApi::ok(&[EMPTY]);
-        make_ready(&api, &p, Some(BOT)).unwrap();
+        let done = make_ready(&api, &p, Some(BOT)).unwrap();
+        assert_eq!(
+            done,
+            Done {
+                marked_ready: true,
+                requested: false
+            }
+        );
         assert_eq!(api.call_count(), 1);
     }
 
@@ -93,7 +118,8 @@ mod tests {
         make_ready(&api, &draft(), None).unwrap();
         assert_eq!(api.call_count(), 1);
         let api = FakeApi::ok(&[]);
-        make_ready(&api, &pr(), None).unwrap();
+        let done = make_ready(&api, &pr(), None).unwrap();
+        assert_eq!(done, Done::default());
         assert_eq!(api.call_count(), 0);
     }
 
@@ -107,7 +133,7 @@ mod tests {
 
     #[test]
     fn first_error_stops() {
-        let api = FakeApi::new(vec![Err(GithubError::Unauthorized)]);
+        let api = FakeApi::new(vec![Err(GithubError::Unauthorized { from: None })]);
         assert!(make_ready(&api, &draft(), Some(BOT)).is_err());
         assert_eq!(api.call_count(), 1);
     }
