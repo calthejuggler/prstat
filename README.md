@@ -61,9 +61,14 @@ You need a Rust toolchain and a C compiler (on Debian: `apt install build-essent
 cargo install --path .
 ```
 
-Then write `~/.config/prstat/config.toml` by hand.
+Run `prstat` straight away, or write `~/.config/prstat/config.toml` by hand to
+narrow it down and add a bot reviewer.
 
 ## Configuration
+
+prstat works with no config at all: it shows every open PR you authored, in
+any repository, without the bot column. A config file narrows the repositories
+and adds a bot reviewer.
 
 prstat reads the first of these that exists, and never writes to it:
 
@@ -72,8 +77,11 @@ prstat reads the first of these that exists, and never writes to it:
 3. `$XDG_CONFIG_HOME/prstat/config.toml`
 4. `~/.config/prstat/config.toml`
 
+A file named with `--config` or `$PRSTAT_CONFIG` must exist.
+
 ```toml
-# Required. "owner/name" for one repository, "owner/*" for all of an owner's.
+# Optional. "owner/name" for one repository, "owner/*" for all of an owner's.
+# Left out or empty: every repository.
 repos = ["my-org/api", "my-org/*"]
 
 # Optional. Seconds between automatic refreshes; at least 30. Default 60.

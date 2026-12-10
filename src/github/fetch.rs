@@ -344,6 +344,15 @@ mod tests {
     }
 
     #[test]
+    fn search_string_without_repos_searches_everywhere() {
+        let c = Config::from_toml("").unwrap();
+        assert_eq!(
+            search_string(&c, &|_| false),
+            "is:pr is:open archived:false author:@me"
+        );
+    }
+
+    #[test]
     fn search_string_mixes_repo_org_user() {
         let c = cfg(r#"["a/b","acme/*","cal/*"]"#);
         assert_eq!(

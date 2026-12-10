@@ -30,11 +30,25 @@ pub const EXAMPLE: &str = r#"Minimal example:
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    /// Where to look. Empty means every repository the user can see.
     pub repos: Vec<RepoSpec>,
     pub refresh_seconds: u64,
     pub api_url: String,
     pub bot: Option<BotConfig>,
     pub ignore_reviewers: Vec<String>,
+}
+
+impl Default for Config {
+    /// What prstat uses with no config file: all your open PRs, no bot.
+    fn default() -> Config {
+        Config {
+            repos: Vec::new(),
+            refresh_seconds: 60,
+            api_url: DEFAULT_API_URL.to_string(),
+            bot: None,
+            ignore_reviewers: Vec::new(),
+        }
+    }
 }
 
 /// One entry of `repos`: `owner/name`, or `owner/*` for every repo of an owner.
@@ -55,20 +69,12 @@ pub struct BotConfig {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("no config file found; looked in:\n{}\n\n{EXAMPLE}", list_paths(.tried))]
+    #[error("config file not found: {}\n\n{EXAMPLE}", .tried.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "))]
     NotFound { tried: Vec<PathBuf> },
     #[error("could not read {}: {source}", .path.display())]
     Read { path: PathBuf, source: io::Error },
     #[error("invalid config {}: {message}\n\n{EXAMPLE}", .path.display())]
     Invalid { path: PathBuf, message: String },
-}
-
-fn list_paths(paths: &[PathBuf]) -> String {
-    paths
-        .iter()
-        .map(|p| format!("  {}", p.display()))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 #[derive(Deserialize)]
@@ -124,9 +130,6 @@ impl Config {
     pub fn from_toml(s: &str) -> Result<Config, String> {
         let raw: RawConfig = toml::from_str(s).map_err(|e| e.to_string())?;
         let repos = raw.repos.unwrap_or_default();
-        if repos.is_empty() {
-            return Err("`repos` must list at least one repository".into());
-        }
         let repos = repos
             .iter()
             .map(|r| parse_repo(r))
@@ -162,27 +165,42 @@ impl Config {
         })
     }
 
-    /// Load from the first existing candidate path. Never creates a file.
+    /// Load from the first existing candidate path, or use the defaults when
+    /// there is no config file. Never creates a file.
     pub fn load(cli_path: Option<&Path>) -> Result<Config, ConfigError> {
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let explicit_env = env("PRSTAT_CONFIG");
         let tried = candidate_paths(
             cli_path,
-            env("PRSTAT_CONFIG").as_deref(),
+            explicit_env.as_deref(),
             env("XDG_CONFIG_HOME").as_deref(),
             env("HOME").as_deref(),
         );
-        let Some(path) = tried.iter().find(|p| p.exists()) else {
-            return Err(ConfigError::NotFound { tried });
-        };
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
-            path: path.clone(),
-            source,
-        })?;
-        Config::from_toml(&text).map_err(|message| ConfigError::Invalid {
-            path: path.clone(),
-            message,
-        })
+        load_from(&tried, cli_path.is_some() || explicit_env.is_some())
     }
+}
+
+/// Reads the first of `candidates` that exists. If none does, that is an
+/// error only when the user named the file (`explicit`); otherwise the
+/// defaults apply.
+pub fn load_from(candidates: &[PathBuf], explicit: bool) -> Result<Config, ConfigError> {
+    let Some(path) = candidates.iter().find(|p| p.exists()) else {
+        return if explicit {
+            Err(ConfigError::NotFound {
+                tried: candidates.to_vec(),
+            })
+        } else {
+            Ok(Config::default())
+        };
+    };
+    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.clone(),
+        source,
+    })?;
+    Config::from_toml(&text).map_err(|message| ConfigError::Invalid {
+        path: path.clone(),
+        message,
+    })
 }
 
 /// Where to look for the config, in order. An explicit `--config` or
@@ -273,9 +291,34 @@ ignore = ["coderabbitai"]
     }
 
     #[test]
-    fn rejects_missing_or_empty_repos() {
-        assert!(Config::from_toml("").is_err());
-        assert!(Config::from_toml("repos=[]").is_err());
+    fn missing_or_empty_repos_means_everywhere() {
+        assert_eq!(Config::from_toml("").unwrap().repos, vec![]);
+        assert_eq!(Config::from_toml("repos=[]").unwrap().repos, vec![]);
+        assert_eq!(Config::from_toml("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn defaults_without_a_file() {
+        let c = Config::default();
+        assert!(c.repos.is_empty());
+        assert!(c.bot.is_none());
+        assert_eq!(c.refresh_seconds, 60);
+        assert_eq!(c.api_url, DEFAULT_API_URL);
+    }
+
+    #[test]
+    fn no_file_at_default_paths_uses_defaults() {
+        let missing = vec![PathBuf::from("/nonexistent/prstat/config.toml")];
+        assert_eq!(load_from(&missing, false).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn missing_explicit_path_is_an_error() {
+        let missing = vec![PathBuf::from("/nonexistent/prstat/config.toml")];
+        assert!(matches!(
+            load_from(&missing, true),
+            Err(ConfigError::NotFound { .. })
+        ));
     }
 
     #[test]
