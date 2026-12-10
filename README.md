@@ -76,7 +76,7 @@ prstat reads the first of these that exists, and never writes to it:
 # Required. "owner/name" for one repository, "owner/*" for all of an owner's.
 repos = ["my-org/api", "my-org/*"]
 
-# Optional. Seconds between automatic refreshes; at least 15. Default 60.
+# Optional. Seconds between automatic refreshes; at least 30. Default 60.
 refresh_seconds = 60
 
 # Optional. For GitHub Enterprise. Default https://api.github.com/graphql
@@ -86,7 +86,8 @@ refresh_seconds = 60
 [bot]
 login = "my-review-bot"           # its GitHub login
 name = "bot"                      # shown in column titles; defaults to login
-# The bot's status comment: a comment containing this marker, whose first
+# Optional: the bot's status comment. Without it, the bot counts as busy
+# only while it is a requested reviewer. A comment containing this marker, whose first
 # bold line says what it is doing. When that line contains `status_submitted`
 # the review is complete; anything else means it is still reviewing.
 status_marker = "<!-- my-review-bot:review-status -->"
@@ -118,7 +119,7 @@ A pull request goes in the first column whose rule matches.
 |--------|------|
 | Self-review | It is a draft, or the bot has never been requested and has never reviewed it. |
 | Fix comments | There is an unresolved review thread from the bot or a human, an unanswered bot question, or a human requested changes and hasn't been re-requested. |
-| Waiting for bot | The bot is a requested reviewer, or its status comment says it is still reviewing. |
+| Waiting for bot | The bot is a requested reviewer, or its status comment says it is still reviewing (or hasn't appeared yet). |
 | Fix comments | The bot finished its review and did not approve. |
 | LFR | The bot approved, and no human has approved yet. |
 | Ready to merge | The bot and a human approved, and no human is requesting changes. |
@@ -149,7 +150,9 @@ the bot's last review covered an older commit than the current head.
 
 ## Rate limits
 
-One refresh costs about 1–2 of GitHub's 5,000 GraphQL points per hour. If
+One refresh costs about 9 of GitHub's 5,000 GraphQL points per hour (more if
+you have over 25 open PRs), so the default 60-second refresh uses roughly 540
+points an hour. `refresh_seconds` can't go below 30. If
 GitHub rate-limits prstat, or fewer than 100 points remain, automatic refresh
 pauses until GitHub's reset time and the status line says so. `R` still works.
 

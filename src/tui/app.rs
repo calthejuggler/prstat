@@ -42,6 +42,8 @@ pub struct App {
     pub bot_name: Option<String>,
     /// Automatic refresh is held off until then (rate limiting).
     pub paused_until: Option<DateTime<Local>>,
+    /// The PR the confirmation prompt is asking about.
+    pub confirming: Option<Box<PullRequest>>,
 }
 
 impl App {
@@ -59,6 +61,7 @@ impl App {
             message: None,
             bot_name: cfg.bot.as_ref().map(|b| b.name.clone()),
             paused_until: None,
+            confirming: None,
         }
     }
 
@@ -96,9 +99,8 @@ impl App {
             }
             Mode::ConfirmReady => {
                 self.mode = Mode::Normal;
-                match (key.code, self.selected()) {
-                    (KeyCode::Char('y'), Some(card)) => {
-                        let pr = Box::new(card.pr.clone());
+                match (key.code, self.confirming.take()) {
+                    (KeyCode::Char('y'), Some(pr)) => {
                         self.loading = true;
                         Action::MakeReady(pr)
                     }
@@ -134,7 +136,12 @@ impl App {
                     None => Action::None,
                 };
             }
-            KeyCode::Char('r') if self.selected().is_some() => self.mode = Mode::ConfirmReady,
+            KeyCode::Char('r') => {
+                if let Some(card) = self.selected() {
+                    self.confirming = Some(Box::new(card.pr.clone()));
+                    self.mode = Mode::ConfirmReady;
+                }
+            }
             KeyCode::Char('R') => {
                 self.loading = true;
                 return Action::Refresh;
@@ -332,6 +339,18 @@ mod tests {
         assert!(matches!(app.on_key(key('y')), Action::MakeReady(p) if p.number == 1));
         assert_eq!(app.mode, Mode::Normal);
         assert!(app.loading);
+    }
+
+    #[test]
+    fn confirm_acts_on_pr_it_showed_even_after_reload() {
+        let mut app = loaded();
+        app.on_key(key('G'));
+        assert_eq!(selected(&app), 3);
+        app.on_key(key('r'));
+        app.on_loaded(Ok(vec![card(1, "One", Column::SelfReview, vec![])]), now());
+        assert_eq!(app.confirming.as_ref().unwrap().number, 3);
+        assert!(matches!(app.on_key(key('y')), Action::MakeReady(p) if p.number == 3));
+        assert!(app.confirming.is_none());
     }
 
     #[test]

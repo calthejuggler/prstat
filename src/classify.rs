@@ -188,8 +188,11 @@ pub fn classify(pr: &PullRequest, cfg: &Config) -> Classification {
             .reviews
             .iter()
             .any(|r| r.author.as_ref().is_some_and(|a| is_bot(&a.login)));
-    let bot_busy =
-        bot_cfg.is_some() && (bot_requested || status.as_ref().is_none_or(|s| !s.submitted));
+    // Without a status marker there is no status comment to read, so the bot
+    // counts as busy only while it is a requested reviewer.
+    let has_status_marker = bot_cfg.is_some_and(|b| b.status_marker.is_some());
+    let bot_busy = bot_cfg.is_some()
+        && (bot_requested || (has_status_marker && status.as_ref().is_none_or(|s| !s.submitted)));
     let stale_review = status
         .as_ref()
         .and_then(|s| s.head.as_deref())
@@ -521,6 +524,35 @@ mod tests {
         assert!(c.stale_review);
         assert_eq!(c.column, Column::Lfr);
         assert!(!classify(&lfr_pr(), &cfg()).stale_review);
+    }
+
+    fn login_only_bot() -> Config {
+        let mut c = cfg();
+        let b = c.bot.as_mut().unwrap();
+        b.status_marker = None;
+        b.status_submitted = None;
+        b.question_marker = None;
+        c
+    }
+
+    #[test]
+    fn bot_without_status_marker_reaches_lfr_after_approval() {
+        let mut p = pr();
+        p.reviews.push(review(BOT, Approved, 1));
+        assert_eq!(classify(&p, &login_only_bot()).column, Column::Lfr);
+    }
+
+    #[test]
+    fn bot_without_status_marker_waits_only_while_requested() {
+        let mut p = pr();
+        p.requested_reviewers.push(BOT.into());
+        assert_eq!(
+            classify(&p, &login_only_bot()).column,
+            Column::WaitingForBot
+        );
+        let mut p = pr();
+        p.reviews.push(review(BOT, ChangesRequested, 1));
+        assert_eq!(classify(&p, &login_only_bot()).column, Column::FixComments);
     }
 
     #[test]

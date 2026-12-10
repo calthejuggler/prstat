@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Lower bound on automatic refresh, to stay clear of GitHub's secondary rate limits.
-pub const MIN_REFRESH_SECONDS: u64 = 15;
+pub const MIN_REFRESH_SECONDS: u64 = 30;
 
 pub const DEFAULT_API_URL: &str = "https://api.github.com/graphql";
 
@@ -136,6 +136,15 @@ impl Config {
             return Err(format!(
                 "`refresh_seconds` must be at least {MIN_REFRESH_SECONDS}, to stay clear of GitHub's rate limits"
             ));
+        }
+        if let Some(b) = &raw.bot
+            && b.status_marker.is_some()
+            && b.status_submitted.is_none()
+        {
+            return Err(
+                "[bot] has `status_marker` but no `status_submitted`: set the headline text that means the review is complete"
+                    .into(),
+            );
         }
         let bot = raw.bot.map(|b| BotConfig {
             name: b.name.unwrap_or_else(|| b.login.clone()),
@@ -280,15 +289,24 @@ ignore = ["coderabbitai"]
     }
 
     #[test]
-    fn rejects_refresh_below_15() {
+    fn rejects_refresh_below_30() {
         assert!(Config::from_toml("repos=[\"a/b\"]\nrefresh_seconds=0").is_err());
-        assert!(Config::from_toml("repos=[\"a/b\"]\nrefresh_seconds=14").is_err());
+        assert!(Config::from_toml("repos=[\"a/b\"]\nrefresh_seconds=29").is_err());
         assert_eq!(
-            Config::from_toml("repos=[\"a/b\"]\nrefresh_seconds=15")
+            Config::from_toml("repos=[\"a/b\"]\nrefresh_seconds=30")
                 .unwrap()
                 .refresh_seconds,
-            15
+            30
         );
+    }
+
+    #[test]
+    fn status_marker_requires_status_submitted() {
+        let e =
+            Config::from_toml("repos=[\"a/b\"]\n[bot]\nlogin=\"x\"\nstatus_marker=\"<!-- m -->\"")
+                .unwrap_err();
+        assert!(e.contains("status_submitted"), "{e}");
+        assert!(Config::from_toml("repos=[\"a/b\"]\n[bot]\nlogin=\"x\"").is_ok());
     }
 
     #[test]

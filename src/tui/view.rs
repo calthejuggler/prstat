@@ -198,13 +198,6 @@ fn render_card(card: &Card, selected: bool, r: Rect, frame: &mut Frame, now: Dat
 }
 
 fn render_status(app: &App, frame: &mut Frame, rect: Rect, start: usize, visible: usize) {
-    if let Some(e) = &app.error {
-        frame.render_widget(
-            Paragraph::new(e.as_str()).style(Style::new().fg(Color::Red)),
-            rect,
-        );
-        return;
-    }
     let mut parts = Vec::new();
     if app.loading {
         parts.push("refreshing…".to_string());
@@ -217,6 +210,15 @@ fn render_status(app: &App, frame: &mut Frame, rect: Rect, start: usize, visible
     if let Some(m) = &app.message {
         parts.push(m.clone());
     }
+    let mut spans = Vec::new();
+    if let Some(e) = &app.error {
+        spans.push(Span::styled(e.clone(), Style::new().fg(Color::Red)));
+        if !parts.is_empty() {
+            spans.push(Span::raw(" · "));
+        }
+    }
+    spans.push(Span::raw(parts.join(" · ")));
+
     let left_more = start;
     let right_more = app.columns.len().saturating_sub(start + visible);
     let mut more = Vec::new();
@@ -227,7 +229,7 @@ fn render_status(app: &App, frame: &mut Frame, rect: Rect, start: usize, visible
         more.push(format!("{right_more} more ›"));
     }
     let [l, r] = Layout::horizontal([Constraint::Min(0), Constraint::Length(20)]).areas(rect);
-    frame.render_widget(Paragraph::new(parts.join(" · ")), l);
+    frame.render_widget(Paragraph::new(Line::from(spans)), l);
     frame.render_widget(Paragraph::new(more.join("  ")).right_aligned(), r);
 }
 
@@ -243,8 +245,8 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 }
 
 fn render_confirm(app: &App, frame: &mut Frame, area: Rect) {
-    let Some(card) = app.selected() else { return };
-    let target = format!("{}#{}", card.pr.repo, card.pr.number);
+    let Some(pr) = &app.confirming else { return };
+    let target = format!("{}#{}", pr.repo, pr.number);
     let text = match &app.bot_name {
         Some(bot) => format!("Mark {target} ready and request {bot}? (y/n)"),
         None => format!("Mark {target} ready for review? (y/n)"),
@@ -407,6 +409,18 @@ mod tests {
     }
 
     #[test]
+    fn error_keeps_age_and_pause_visible() {
+        let mut app = sample();
+        app.last_refresh = Some(Local.with_ymd_and_hms(2026, 12, 10, 9, 8, 7).unwrap());
+        app.paused_until = Some(Local.with_ymd_and_hms(2026, 12, 10, 14, 32, 0).unwrap());
+        app.error = Some("rate limited by GitHub".into());
+        let s = draw(&app, 140, 20);
+        assert!(s.contains("rate limited by GitHub"), "{s}");
+        assert!(s.contains("updated 09:08:07"), "{s}");
+        assert!(s.contains("auto-refresh paused until 14:32"), "{s}");
+    }
+
+    #[test]
     fn key_hint_names_bot() {
         assert!(draw(&sample(), 140, 20).contains("r ready for review-bot"));
         let mut c = cfg();
@@ -417,7 +431,10 @@ mod tests {
     #[test]
     fn confirm_popup() {
         let mut app = sample();
-        app.mode = Mode::ConfirmReady;
+        app.on_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('r'),
+        ));
+        assert_eq!(app.mode, Mode::ConfirmReady);
         let s = draw(&app, 140, 20);
         assert!(
             s.contains("Mark o/r#1 ready and request review-bot? (y/n)"),

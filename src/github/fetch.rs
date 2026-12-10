@@ -25,7 +25,7 @@ fn search_query() -> String {
          author{{login}} repository{{nameWithOwner}} \
          reviewRequests(first:50){{nodes{{requestedReviewer{{__typename ... on User{{login}} ... on Bot{{login}}}}}}}} \
          reviews(first:100){{pageInfo{{hasNextPage endCursor}} nodes{{{REVIEW_FIELDS}}}}} \
-         reviewThreads(first:100){{pageInfo{{hasNextPage endCursor}} nodes{{{THREAD_FIELDS}}}}} \
+         reviewThreads(first:30){{pageInfo{{hasNextPage endCursor}} nodes{{{THREAD_FIELDS}}}}} \
          comments(first:100){{pageInfo{{hasNextPage endCursor}} nodes{{{COMMENT_FIELDS}}}}}\
          }}}}}}}}"
     )
@@ -428,6 +428,15 @@ mod tests {
         assert_eq!(api.call(0).1["login"], "acme");
         assert!(api.call(1).1["q"].as_str().unwrap().ends_with("org:acme"));
         assert_eq!(api.call_count(), 2);
+    }
+
+    #[test]
+    fn search_query_stays_cheap() {
+        // 30 threads per page keeps one search page at about 9 GraphQL points
+        // (measured with rateLimit(dryRun:true)); 100 cost 26.
+        let q = search_query();
+        assert!(q.contains("search(query:$q,type:ISSUE,first:25"));
+        assert!(q.contains("reviewThreads(first:30)"));
     }
 
     #[test]
