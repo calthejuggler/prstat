@@ -1,7 +1,20 @@
 //! Which column a pull request belongs in, and why. Pure: no I/O.
 //!
-//! The rules are the six-row table in the design doc, evaluated top to
-//! bottom; the first match wins.
+//! The first matching rule wins:
+//!
+//! 1. Self-review: a draft, or a bot is configured but hasn't been requested,
+//!    hasn't reviewed and hasn't posted a status comment.
+//! 2. Fix comments: an open thread from the bot or a human, an unanswered bot
+//!    question, or a human whose verdict is "changes requested" and who
+//!    hasn't been re-requested.
+//! 3. Waiting for bot: the bot is requested, or its status comment is missing
+//!    or doesn't say the review was submitted.
+//! 4. Fix comments: the bot finished without approving.
+//! 5. LFR: no human has approved, or some human's verdict isn't an approval.
+//! 6. Ready to merge: every human with a verdict approved, and at least one did.
+//!
+//! "Human" means anyone but the PR author, the bot, accounts in
+//! `reviewers.ignore` and GitHub App bots.
 
 use crate::bot;
 use crate::config::Config;
@@ -38,6 +51,7 @@ impl Column {
         }
     }
 
+    /// Header text; the Waiting column names the bot.
     pub fn title(self, bot_name: Option<&str>) -> String {
         match self {
             Column::SelfReview => "Self-review".into(),
@@ -133,6 +147,7 @@ fn verdicts<'a>(reviews: impl Iterator<Item = &'a Review>) -> BTreeMap<String, V
         .collect()
 }
 
+/// Puts `pr` in a column, with the reasons shown on its card.
 pub fn classify(pr: &PullRequest, cfg: &Config) -> Classification {
     let bot_cfg = cfg.bot.as_ref();
     let is_bot = |login: &str| bot_cfg.is_some_and(|b| b.login.eq_ignore_ascii_case(login));

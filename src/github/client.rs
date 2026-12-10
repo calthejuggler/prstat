@@ -163,6 +163,7 @@ pub struct Client {
 const MAX_BODY: u64 = 64 * 1024 * 1024;
 
 impl Client {
+    /// An HTTPS client for `api_url` with a 30-second timeout.
     pub fn new(api_url: &str, token: Token) -> Client {
         let tls = TlsConfig::builder()
             .provider(TlsProvider::Rustls)

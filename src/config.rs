@@ -12,7 +12,7 @@ pub const MIN_REFRESH_SECONDS: u64 = 30;
 pub const DEFAULT_API_URL: &str = "https://api.github.com/graphql";
 
 /// Printed alongside config errors so a first-time user has something to copy.
-pub const EXAMPLE: &str = r#"Minimal example:
+pub const EXAMPLE: &str = r#"Example:
 
     repos = ["your-org/your-repo", "your-org/*"]
 
@@ -28,6 +28,7 @@ pub const EXAMPLE: &str = r#"Minimal example:
     ignore = ["coderabbitai", "github-actions"]
 "#;
 
+/// Everything prstat reads from `config.toml`, with defaults filled in.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     /// Where to look. Empty means every repository the user can see.
@@ -128,6 +129,8 @@ fn parse_repo(s: &str) -> Result<RepoSpec, String> {
 }
 
 impl Config {
+    /// Parses and checks a config file's contents. The error is a sentence
+    /// for the user.
     pub fn from_toml(s: &str) -> Result<Config, String> {
         let raw: RawConfig = toml::from_str(s).map_err(|e| e.to_string())?;
         let repos = raw.repos.unwrap_or_default();
