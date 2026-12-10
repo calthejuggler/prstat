@@ -1,3 +1,6 @@
+//! prstat's library: fetching, sorting and showing your open pull requests.
+//! `main.rs` is the command line on top.
+
 pub mod bot;
 pub mod cache;
 pub mod classify;

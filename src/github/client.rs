@@ -31,11 +31,12 @@ fn from_text(from: &Option<String>) -> String {
         .unwrap_or_default()
 }
 
-fn fix_text(from: &Option<String>) -> &'static str {
+fn fix_text(from: &Option<String>) -> String {
     match from.as_deref() {
-        None => "",
-        Some(f) if f.starts_with('`') => "; try `gh auth login`",
-        Some(_) => "; unset it to use `gh auth token` instead",
+        None => String::new(),
+        // `gh auth token ...` -> try `gh auth login ...`, keeping any --hostname.
+        Some(f) if f.starts_with('`') => format!("; try {}", f.replace("auth token", "auth login")),
+        Some(_) => "; unset it to use `gh auth token` instead".into(),
     }
 }
 
@@ -142,9 +143,19 @@ pub fn token_sources(host: Option<&str>) -> (Vec<&'static str>, Vec<String>) {
 }
 
 /// A token for the GraphQL endpoint at `api_url`, from the environment or `gh`.
+/// Names the Enterprise host in a token from `gh`, so error hints point at
+/// the right `gh auth login`.
+fn enterprise_source(host: &str, mut token: Token) -> Token {
+    if token.source.starts_with('`') {
+        token.source = format!("`gh auth token --hostname {host}`");
+    }
+    token
+}
+
 pub fn resolve_token(api_url: &str) -> Result<Token, GithubError> {
-    let (vars, args) = token_sources(token_host(api_url).as_deref());
-    token_from(
+    let host = token_host(api_url);
+    let (vars, args) = token_sources(host.as_deref());
+    let token = token_from(
         vars.into_iter()
             .map(|v| (v, std::env::var(v).ok()))
             .collect(),
@@ -159,7 +170,14 @@ pub fn resolve_token(api_url: &str) -> Result<Token, GithubError> {
                 .success()
                 .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
         },
-    )
+    );
+    match (host, token) {
+        (Some(h), Ok(t)) => Ok(enterprise_source(&h, t)),
+        (Some(h), Err(GithubError::NoToken(_))) => Err(GithubError::NoToken(format!(
+            "set GH_ENTERPRISE_TOKEN or GITHUB_ENTERPRISE_TOKEN, or log in with `gh auth login --hostname {h}`"
+        ))),
+        (_, t) => t,
+    }
 }
 
 /// Something that can run a GraphQL query. A trait so fetch and actions can
@@ -411,6 +429,26 @@ mod tests {
         let shown = format!("{t:?}");
         assert!(!shown.contains("ghp_secret"), "{shown}");
         assert!(shown.contains("GH_TOKEN"));
+    }
+
+    #[test]
+    fn enterprise_hints_name_the_host() {
+        let t = enterprise_source(
+            "ghe.example.com",
+            Token {
+                value: "v".into(),
+                source: "`gh auth token`".into(),
+            },
+        );
+        assert_eq!(t.source, "`gh auth token --hostname ghe.example.com`");
+        let e = GithubError::Unauthorized {
+            from: Some(t.source),
+        };
+        assert!(
+            e.to_string()
+                .ends_with("try `gh auth login --hostname ghe.example.com`"),
+            "{e}"
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@ pub const DEFAULT_API_URL: &str = "https://api.github.com/graphql";
 /// Printed alongside config errors so a first-time user has something to copy.
 pub const EXAMPLE: &str = r#"Example:
 
-    repos = ["your-org/your-repo", "your-org/*"]
+    repos = ["my-org/my-repo", "my-org/*"]
 
     # Optional: a bot reviewer that reviews before humans do.
     [bot]

@@ -24,7 +24,7 @@ const HELP: &[(&str, &str)] = &[
     ("j k / ↓ ↑", "Move within a column"),
     ("g G", "Top / bottom of column"),
     ("enter o", "Open the PR in the browser"),
-    ("r", "Mark ready and request the bot (asks first)"),
+    ("r", ""), // filled in with the bot's name
     ("y", "Copy the PR URL"),
     ("R", "Refresh now"),
     ("?", "Help"),
@@ -106,7 +106,7 @@ pub fn render(app: &App, frame: &mut Frame, now: DateTime<Utc>) {
 
     match &app.mode {
         Mode::ConfirmReady(pr) => render_confirm(app, pr, frame, area),
-        Mode::Help => render_help(frame, area),
+        Mode::Help => render_help(app, frame, area),
         Mode::Normal => {}
     }
 }
@@ -299,21 +299,31 @@ fn render_confirm(app: &App, pr: &PullRequest, frame: &mut Frame, area: Rect) {
     );
 }
 
-fn render_help(frame: &mut Frame, area: Rect) {
+fn render_help(app: &App, frame: &mut Frame, area: Rect) {
+    let ready = match &app.bot_name {
+        Some(bot) => format!("Mark ready and request {bot} (asks first)"),
+        None => "Mark ready for review (asks first)".to_string(),
+    };
     let lines: Vec<Line> = HELP
         .iter()
         .map(|(k, d)| {
+            let d = if *k == "r" {
+                ready.clone()
+            } else {
+                (*d).to_string()
+            };
             Line::from(vec![
                 Span::styled(
                     format!("{k:<12}"),
                     Style::new().add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(*d),
+                Span::raw(d),
             ])
         })
         .collect();
     let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
-    let r = centered(area, 46, height);
+    let width = lines.iter().map(Line::width).max().unwrap_or(0) + 2;
+    let r = centered(area, u16::try_from(width).unwrap_or(u16::MAX), height);
     frame.render_widget(Clear, r);
     frame.render_widget(
         Paragraph::new(lines).block(
@@ -618,6 +628,16 @@ mod tests {
         assert!(draw(&app, 140, 20).contains("cached from 11:00"));
         app.on_loaded(Ok(vec![]), today);
         assert!(draw(&app, 140, 20).contains("updated 11:00:00"));
+    }
+
+    #[test]
+    fn help_names_the_bot_only_when_there_is_one() {
+        let mut app = sample();
+        app.mode = Mode::Help;
+        assert!(draw(&app, 140, 30).contains("Mark ready and request review-bot"));
+        app.bot_name = None;
+        let s = draw(&app, 140, 30);
+        assert!(s.contains("Mark ready for review (asks first)"), "{s}");
     }
 
     #[test]

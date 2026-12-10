@@ -11,9 +11,9 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
-    /// Path to config.toml. Without it: $PRSTAT_CONFIG if set, else
-    /// $XDG_CONFIG_HOME/prstat/config.toml (~/.config/prstat/config.toml).
-    /// The file is optional; with none, every repo you can see is searched.
+    /// Path to config.toml. Without it: $PRSTAT_CONFIG if set, else the first
+    /// that exists of $XDG_CONFIG_HOME/prstat/config.toml and
+    /// ~/.config/prstat/config.toml. With no file, every repo is searched.
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
     #[command(subcommand)]
@@ -55,7 +55,7 @@ fn main() -> Result<()> {
             }
             if fetched.hidden > 0 {
                 eprintln!(
-                    "prstat: {} PR(s) hidden: no access (check the token's SSO authorization)",
+                    "prstat: {} PR(s) hidden; your token may not be SSO-authorized for their organization",
                     fetched.hidden
                 );
             }

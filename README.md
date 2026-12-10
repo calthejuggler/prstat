@@ -8,13 +8,13 @@ sorted into columns by what each one needs next.
 ┌──────────────────┐ ┌────────────────────┐ ┌─────────────────────┐ ┌────────────────┐ ┌────────────────┐
 │api #4964    draft│ │api #6190           │ │api #6134          ?1│ │api #6191       │ │infra #71       │
 │add login page…   │ │retry failed upl…   │ │cache purge metri…   │ │rate limit sear…│ │Add health ch…  │
-│draft · 2d        │ │reviewing · 4m      │ │2 threads · ✓ sam    │ │✓ bot · 1d      │ │✓ bot · ✓ ana   │
+│draft · 2d        │ │reviewing · 4m      │ │2 threads · 1 quest… │ │✓ bot · 1d      │ │✓ bot · ✓ ana   │
 └──────────────────┘ └────────────────────┘ └─────────────────────┘ └────────────────┘ └────────────────┘
  hjkl/arrows move  enter open  r ready for bot  y copy url  R refresh  ? help  q quit
 ```
 
 It's built for teams with a bot reviewer that reviews before humans do, but
-works without one too.
+works without one too. LFR means "looking for review": waiting on a human.
 
 ## Install
 
@@ -24,13 +24,18 @@ works without one too.
 nix run github:<owner>/prstat
 ```
 
-Or with Home Manager, which can also write the config file for you:
+Or with Home Manager, which can also write the config file for you. In your
+flake:
+
+```nix
+inputs.prstat.url = "github:<owner>/prstat";
+inputs.prstat.inputs.nixpkgs.follows = "nixpkgs";
+```
+
+and in your Home Manager configuration:
 
 ```nix
 {
-  inputs.prstat.url = "github:<owner>/prstat";
-
-  # in your Home Manager configuration:
   imports = [ inputs.prstat.homeManagerModules.default ];
 
   programs.prstat = {
@@ -54,7 +59,7 @@ Or with Home Manager, which can also write the config file for you:
 [Configuration](#configuration) works there. Leave `settings` empty and no file
 is written.
 
-### Debian, macOS and others
+### From source
 
 You need Rust 1.88 or newer and a C compiler (on Debian `apt install
 build-essential`, on macOS `xcode-select --install`).
@@ -74,15 +79,11 @@ prstat works with no config at all: it shows every open PR you authored, in
 any repository, without the bot column. A config file narrows the repositories
 and adds a bot reviewer.
 
-prstat never writes the file. It looks in one place:
-
-- `--config <path>` if given, otherwise
-- `$PRSTAT_CONFIG` if set, otherwise
-- `$XDG_CONFIG_HOME/prstat/config.toml`, or `~/.config/prstat/config.toml` when
-  `XDG_CONFIG_HOME` isn't set.
-
-A file named with `--config` or `$PRSTAT_CONFIG` has to exist. The default one
-doesn't.
+prstat never writes the file. With `--config <path>` it reads that file;
+otherwise with `$PRSTAT_CONFIG` set it reads that one. Either has to exist.
+Without both, it reads the first that exists of
+`$XDG_CONFIG_HOME/prstat/config.toml` and `~/.config/prstat/config.toml`, and
+uses the defaults if neither does.
 
 ```toml
 # Optional. "owner/name" for one repository, "owner/*" for all of an owner's.
@@ -98,14 +99,14 @@ refresh_seconds = 60
 # Optional: a bot reviewer that reviews before humans do.
 [bot]
 login = "my-review-bot"           # its GitHub login (a user account, not an App)
-name = "bot"                      # shown in column titles; defaults to login
+name = "bot"                      # what the board calls it; defaults to login
 
 # Optional. Text that marks the bot's status comment. prstat reads the newest
 # such comment: its headline is the first **bold** text after the marker, or
 # else the first non-empty line. The review counts as done when the headline
 # contains `status_submitted` (ignoring case); anything else means the bot is
 # still reviewing. Without a marker, the bot counts as busy only while it is
-# a requested reviewer.
+# a requested reviewer. `status_submitted` is required with `status_marker`.
 status_marker = "<!-- my-review-bot:review-status -->"
 status_submitted = "Review submitted"
 
@@ -130,9 +131,8 @@ The token is never stored in the config. prstat uses the first of:
 2. `$GITHUB_TOKEN`
 3. the output of `gh auth token`, if the GitHub CLI is installed and logged in
 
-If a 401 error names `GH_TOKEN` and `gh` works for you, the variable is
-probably stale: unset it. For GitHub Enterprise the order is
-`$GH_ENTERPRISE_TOKEN`, `$GITHUB_ENTERPRISE_TOKEN`, then
+A 401 error says which of these the token came from. For GitHub Enterprise
+the order is `$GH_ENTERPRISE_TOKEN`, `$GITHUB_ENTERPRISE_TOKEN`, then
 `gh auth token --hostname <host>`, so a github.com token is never sent
 elsewhere.
 
@@ -142,14 +142,15 @@ read. The status line says how many were hidden.
 ## The columns
 
 A pull request goes in the first column whose rule matches, top to bottom.
-Fix comments appears twice because it catches two different things: comments
-to address, and a finished bot review that didn't approve.
+Self-review and Fix comments each appear twice, because each catches two
+different situations.
 
 | Column | When |
 |--------|------|
 | Self-review | It's a draft, or the bot hasn't been requested, hasn't reviewed and hasn't posted a status comment. |
 | Fix comments | There's an unresolved review thread from the bot or a human, an unanswered bot question, or a human requested changes and hasn't been re-requested. |
-| Waiting for bot | The bot is a requested reviewer, or its status comment is missing or doesn't say the review was submitted. |
+| Waiting for bot | The bot is a requested reviewer, or (with `status_marker` set) its status comment is missing or doesn't say the review was submitted. |
+| Self-review | The bot's latest approval or change request was dismissed, for example on push. Press `r` to ask again. |
 | Fix comments | The bot finished its review and didn't approve. |
 | LFR | The bot approved, but no human has approved, or a human you re-requested still has changes requested. |
 | Ready to merge | The bot approved, and every human with a verdict approved (at least one did). |
@@ -166,8 +167,8 @@ open threads or requested changes are Fix comments, and the rest are LFR or
 Ready to merge depending on human approval.
 
 Badges on a card: `draft`; `?N` for unanswered bot questions; `stale` when
-the bot's status comment has a `` Head: `sha` `` line for an older commit than
-the PR's current head.
+the bot's status comment has a `` Head: `sha` `` line for a different commit
+than the PR's current head.
 
 ## Keys
 
@@ -177,42 +178,51 @@ the PR's current head.
 | `j` `k` / `↓` `↑` | Move within a column |
 | `g` `G` | Top / bottom of column |
 | `enter` `o` | Open the PR in the browser |
-| `r` | Mark ready and request the bot (asks first; Enter confirms) |
+| `r` | Mark ready and request the bot (asks first: Enter confirms, any other key cancels) |
 | `y` | Copy the PR URL |
 | `R` | Refresh now |
-| `?` | Help |
+| `?` | Help (any key closes it) |
 | `q` `ctrl-c` | Quit |
 
-`r` marks the PR ready if it's a draft, then requests the bot unless it's
-already requested; with no bot it only marks the PR ready. It needs write
-access to the repository, and the bot has to be a user account. The status
-line says what was done.
+`r` marks the PR ready if it's a draft, then requests the bot (again, if it's
+already requested: the card may be out of date, and asking twice is
+harmless). With no bot it only marks the PR ready. It needs write access to
+the repository, and the bot has to be a user account. It costs two or three
+API calls plus a refresh, and the status line says what was done.
 
 `y` copies through your terminal (OSC 52), so it works over SSH. In tmux you
-need `set -g set-clipboard on`.
+need `set -g set-clipboard on`. The status line says "copied" either way, as
+prstat can't tell whether the terminal took it.
 
 ## Cache
 
 After each successful refresh the board saves your PRs to
 `$XDG_CACHE_HOME/prstat/cache.json` (usually `~/.cache/prstat/cache.json`),
-readable only by you. Next time it opens, it shows those straight away while
-the first refresh runs. Changing `repos` or `api_url` makes it ignore the old
-cache until the next refresh replaces it. Deleting the file is always safe.
+readable only by you. Next time it opens, it shows those straight away, marked
+"cached from", while the first refresh runs. Changing `repos` or `api_url`, or
+adding the first bot marker, makes it ignore the old cache until the next
+refresh replaces it. `prstat list` uses the cache only to size its request and
+always prints fresh data. Deleting the file is always safe.
 
 ## Rate limits
 
 GitHub gives each token 5,000 GraphQL points an hour, shared with `gh` and
-anything else using it. prstat asks for only as many PRs as it last saw, so a
-refresh costs about 2 points with a handful of open PRs and 9 with 25 or more.
-Each extra page, for a PR with over 30 threads or over 100 reviews or
-comments, costs another point. At the default 60 seconds that's roughly 120
-to 540 points an hour, and refresh runs five times less often while the
-terminal isn't focused. `refresh_seconds` can't go below 30.
+anything else using it. prstat asks for only as many PRs as it last saw, plus
+one.
+
+A refresh costs 1 point with a handful of open PRs, 2 with a dozen, and 3 or 4
+for each 25. A PR with over 10 review threads, or over 100 reviews or
+comments, adds a point for each extra page. At the default 60 seconds that's
+roughly 60 to 240 points an hour for up to 25 PRs.
+
+Refresh runs five times less often while the terminal isn't focused, if your
+terminal reports focus (tmux needs `set -g focus-events on`).
+`refresh_seconds` can't go below 30.
 
 If GitHub rate-limits prstat, or fewer than 100 points remain, automatic
-refresh pauses until GitHub's reset time (two minutes if GitHub doesn't say)
-and the status line says so. `R` still works. A failed refresh keeps the last
-board on screen.
+refresh pauses until the time GitHub gives (two minutes if it gives none) and
+the status line says so. `R` still works. A failed refresh keeps the last board
+on screen.
 
 ## Scripting
 
@@ -222,10 +232,11 @@ prstat list --json   # one object per PR: repo, number, title, url, column,
                      # reasons, open_questions, stale_review
 ```
 
-The JSON is an array sorted by column, then newest first. `column` is one of
+The JSON is an array sorted by column, then most recently updated first. `column` is one of
 `self_review`, `waiting_for_bot`, `fix_comments`, `lfr`, `ready_to_merge`.
 `reasons` holds the same strings as the cards, plus `stale review` when it
 applies. Both commands cover open PRs you authored, skipping archived repos.
+If some PRs were hidden by SSO, `list` says so on stderr.
 
 ## Development
 
@@ -233,5 +244,10 @@ applies. Both commands cover open PRs you authored, skipping archived repos.
 nix develop              # or any Rust 1.88+ toolchain and a C compiler
 cargo test
 cargo clippy --all-targets -- -D warnings
-nix flake check          # also builds the package and checks the Home Manager module
+nix flake check          # builds the package and evaluates the Home Manager module
 ```
+
+`classify.rs` holds the column rules and does no I/O. Everything that talks to
+GitHub is in `github/`, and tests replay JSON from `tests/fixtures` through a
+fake API instead of calling it. `tui/app.rs` is key handling with no terminal,
+and `tui/view.rs` draws.
