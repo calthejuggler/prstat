@@ -1,0 +1,10 @@
+{
+  "node": {
+    "comments": {
+      "pageInfo": { "hasNextPage": false, "endCursor": null },
+      "nodes": [
+        { "url": "https://github.com/acme/api/pull/6134#issuecomment-2", "body": "later", "createdAt": "2026-12-04T02:00:00Z", "author": { "__typename": "User", "login": "calthejuggler" } }
+      ]
+    }
+  }
+}

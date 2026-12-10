@@ -1,0 +1,64 @@
+{
+  "search": {
+    "pageInfo": { "hasNextPage": false, "endCursor": null },
+    "nodes": [
+      {
+        "id": "PR_6134",
+        "number": 6134,
+        "title": "feat(cache): purge metrics and failure alert (PROJ-101)",
+        "url": "https://github.com/acme/api/pull/6134",
+        "isDraft": false,
+        "updatedAt": "2026-12-04T19:31:05Z",
+        "headRefOid": "83d0c8664cb4aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "author": { "login": "calthejuggler" },
+        "repository": { "nameWithOwner": "acme/api" },
+        "reviewRequests": { "nodes": [
+          { "requestedReviewer": { "__typename": "User", "login": "sam-dev" } },
+          { "requestedReviewer": { "__typename": "Team" } },
+          { "requestedReviewer": null }
+        ] },
+        "reviews": {
+          "pageInfo": { "hasNextPage": false, "endCursor": null },
+          "nodes": [
+            { "state": "DISMISSED", "submittedAt": "2026-12-04T00:52:14Z", "author": { "__typename": "User", "login": "review-bot" } },
+            { "state": "COMMENTED", "submittedAt": "2026-12-04T09:21:47Z", "author": { "__typename": "User", "login": "calthejuggler" } },
+            { "state": "CHANGES_REQUESTED", "submittedAt": "2026-12-04T16:13:10Z", "author": { "__typename": "User", "login": "sam-dev" } },
+            { "state": "APPROVED", "submittedAt": "2026-12-04T19:11:10Z", "author": { "__typename": "User", "login": "sam-dev" } },
+            { "state": "PENDING", "submittedAt": null, "author": null }
+          ]
+        },
+        "reviewThreads": {
+          "pageInfo": { "hasNextPage": false, "endCursor": null },
+          "nodes": [
+            { "isResolved": false, "isOutdated": true, "comments": { "nodes": [ { "author": { "__typename": "User", "login": "review-bot" } } ] } },
+            { "isResolved": false, "isOutdated": false, "comments": { "nodes": [ { "author": null } ] } },
+            { "isResolved": true, "isOutdated": false, "comments": { "nodes": [ { "author": { "__typename": "Bot", "login": "coderabbitai" } } ] } }
+          ]
+        },
+        "comments": {
+          "pageInfo": { "hasNextPage": false, "endCursor": null },
+          "nodes": [
+            { "url": "https://github.com/acme/api/pull/6134#issuecomment-7396955142", "body": "<!-- review-bot:review-status -->\n**Review submitted**\n\nHead: `83d0c8664cb4` | Updated: 2026-12-04 19:31 UTC", "createdAt": "2026-12-04T00:35:41Z", "author": { "__typename": "User", "login": "review-bot" } },
+            { "url": "https://github.com/acme/api/pull/6134#issuecomment-1", "body": "gone", "createdAt": "2026-12-04T01:00:00Z", "author": null }
+          ]
+        }
+      },
+      {},
+      {
+        "id": "PR_50",
+        "number": 50,
+        "title": "Add health checks to the deploy pipeline",
+        "url": "https://github.com/acme/infra/pull/50",
+        "isDraft": true,
+        "updatedAt": "2026-11-20T10:00:00Z",
+        "headRefOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "author": { "login": "calthejuggler" },
+        "repository": { "nameWithOwner": "acme/infra" },
+        "reviewRequests": { "nodes": [] },
+        "reviews": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] },
+        "reviewThreads": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] },
+        "comments": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] }
+      }
+    ]
+  }
+}
