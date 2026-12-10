@@ -106,14 +106,17 @@ enum Verdict {
     ChangesRequested,
 }
 
-/// Each reviewer's latest approve / request-changes review. Commented,
-/// dismissed and pending reviews never count.
+/// Each reviewer's current verdict: their latest approve, request-changes or
+/// dismissed review. A dismissed one means no verdict, as on GitHub, rather
+/// than falling back to the review before it. Commented and pending reviews
+/// don't change a verdict.
 fn verdicts<'a>(reviews: impl Iterator<Item = &'a Review>) -> BTreeMap<String, Verdict> {
-    let mut latest: BTreeMap<String, (&Review, Verdict)> = BTreeMap::new();
+    let mut latest: BTreeMap<String, (&Review, Option<Verdict>)> = BTreeMap::new();
     for r in reviews {
         let v = match r.state {
-            ReviewState::Approved => Verdict::Approved,
-            ReviewState::ChangesRequested => Verdict::ChangesRequested,
+            ReviewState::Approved => Some(Verdict::Approved),
+            ReviewState::ChangesRequested => Some(Verdict::ChangesRequested),
+            ReviewState::Dismissed => None,
             _ => continue,
         };
         let Some(a) = &r.author else { continue };
@@ -124,7 +127,10 @@ fn verdicts<'a>(reviews: impl Iterator<Item = &'a Review>) -> BTreeMap<String, V
             latest.insert(a.login.clone(), (r, v));
         }
     }
-    latest.into_iter().map(|(k, (_, v))| (k, v)).collect()
+    latest
+        .into_iter()
+        .filter_map(|(k, (_, v))| Some((k, v?)))
+        .collect()
 }
 
 pub fn classify(pr: &PullRequest, cfg: &Config) -> Classification {
@@ -432,6 +438,31 @@ mod tests {
             c.reasons
                 .contains(&Reason::ChangesRequestedBy("sam".into()))
         );
+    }
+
+    #[test]
+    fn dismissed_approval_leaves_no_verdict() {
+        // ana asked for changes, approved, then the approval was dismissed:
+        // GitHub shows ana as having no verdict, not as blocking.
+        let mut p = lfr_pr();
+        p.reviews.push(review("ana", ChangesRequested, 11));
+        p.reviews.push(review("ana", Dismissed, 12));
+        let c = classify(&p, &cfg());
+        assert_eq!(c.column, Column::Lfr);
+        assert!(
+            c.reasons
+                .iter()
+                .all(|r| !matches!(r, Reason::ChangesRequestedBy(_)))
+        );
+    }
+
+    #[test]
+    fn dismissed_bot_review_is_not_an_approval() {
+        let mut p = pr();
+        p.reviews.push(review(BOT, Approved, 10));
+        p.reviews.push(review(BOT, Dismissed, 11));
+        submitted(&mut p);
+        assert_eq!(col(&p), Column::FixComments);
     }
 
     #[test]
