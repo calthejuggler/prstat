@@ -1,23 +1,25 @@
-//! Colours for the board. Every colour is an exact RGB value rather than one
-//! of the terminal's 16 named colours, because themes remap those freely and
-//! contrast can't be guaranteed. The board paints its own background so each
-//! foreground/background pair below has a known contrast ratio.
+//! Colours for the board: a near-black background with plain grey text, like
+//! a default terminal, and a colour per column. Every colour is an exact RGB
+//! value rather than one of the terminal's 16 named colours, because themes
+//! remap those freely and contrast can't be guaranteed. The board paints its
+//! own background so each foreground/background pair below has a known
+//! contrast ratio.
 
 use crate::classify::Column;
 use ratatui::style::Color;
 
 /// Board background.
-pub const BASE_BG: Color = Color::Rgb(0x1e, 0x1e, 0x2e);
+pub const BASE_BG: Color = Color::Rgb(0x0c, 0x0c, 0x0c);
 /// Background of the selected card.
-pub const SELECTED_BG: Color = Color::Rgb(0x31, 0x32, 0x44);
+pub const SELECTED_BG: Color = Color::Rgb(0x26, 0x26, 0x26);
 /// Titles and other main text.
-pub const TEXT_FG: Color = Color::Rgb(0xcd, 0xd6, 0xf4);
+pub const TEXT_FG: Color = Color::Rgb(0xe4, 0xe4, 0xe4);
 /// Reasons, ages and the draft badge.
-pub const MUTED_FG: Color = Color::Rgb(0xa6, 0xad, 0xc8);
+pub const MUTED_FG: Color = Color::Rgb(0xb2, 0xb2, 0xb2);
 /// The key hint line.
-pub const HINT_FG: Color = Color::Rgb(0x93, 0x99, 0xb2);
+pub const HINT_FG: Color = Color::Rgb(0x9e, 0x9e, 0x9e);
 /// Dark text on a coloured background (selected header, question badge).
-pub const INVERSE_FG: Color = Color::Rgb(0x11, 0x11, 0x1b);
+pub const INVERSE_FG: Color = Color::Rgb(0x0c, 0x0c, 0x0c);
 pub const ERROR_FG: Color = Color::Rgb(0xf3, 0x8b, 0xa8);
 pub const STALE_FG: Color = Color::Rgb(0xcb, 0xa6, 0xf7);
 pub const QUESTION_BG: Color = Color::Rgb(0xf9, 0xe2, 0xaf);
