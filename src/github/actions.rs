@@ -16,8 +16,8 @@ pub struct Done {
 }
 
 /// Marks `pr` ready for review if it is a draft, then requests `bot_login`
-/// as a reviewer unless it already is one. Stops at the first error, which
-/// can come after the PR was marked ready.
+/// as a reviewer. Stops at the first error, which can come after the PR was
+/// marked ready.
 pub fn make_ready(
     api: &dyn Graphql,
     pr: &PullRequest,
@@ -31,13 +31,8 @@ pub fn make_ready(
     let Some(login) = bot_login else {
         return Ok(done);
     };
-    if pr
-        .requested_reviewers
-        .iter()
-        .any(|r| r.eq_ignore_ascii_case(login))
-    {
-        return Ok(done);
-    }
+    // Requested even if `pr` says it already is: `pr` can be minutes old,
+    // and asking again with union:true changes nothing if it still is.
     let data = api.graphql(USER_ID, json!({ "login": login }))?;
     let Some(user_id) = data["user"]["id"].as_str().map(str::to_string) else {
         return Err(GithubError::Api(format!("unknown user: {login}")));
@@ -97,19 +92,21 @@ mod tests {
     }
 
     #[test]
-    fn already_requested_skips_request() {
+    fn already_requested_bot_is_requested_again() {
+        // The card can be minutes old: the bot may have finished and dropped
+        // off since. requestReviews with union:true is harmless to repeat.
         let mut p = draft();
         p.requested_reviewers.push(BOT.into());
-        let api = FakeApi::ok(&[EMPTY]);
+        let api = FakeApi::ok(&[EMPTY, USER, EMPTY]);
         let done = make_ready(&api, &p, Some(BOT)).unwrap();
         assert_eq!(
             done,
             Done {
                 marked_ready: true,
-                requested: false
+                requested: true
             }
         );
-        assert_eq!(api.call_count(), 1);
+        assert_eq!(api.call_count(), 3);
     }
 
     #[test]

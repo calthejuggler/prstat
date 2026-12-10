@@ -169,7 +169,7 @@ pub fn worker(
     while let Ok(first) = rx.recv() {
         let batch: Vec<Request> = std::iter::once(first).chain(rx.try_iter()).collect();
         let size = batch.len();
-        let mut events = Vec::new();
+        let mut gone = false;
         let mut needs_refresh = false;
         for req in batch {
             match req {
@@ -180,14 +180,18 @@ pub fn worker(
                     // refresh unless nothing could have changed.
                     needs_refresh |= !matches!(result, Ok(d) if d == Done::default());
                     let msg = result.map(|done| ready_message(done, bot.map(|b| b.name.as_str())));
-                    events.push(Event::ActionDone(msg.map_err(|e| e.to_string())));
+                    // Sent now, not after the refresh, so the result shows at once.
+                    gone |= tx
+                        .send(Event::ActionDone(msg.map_err(|e| e.to_string())))
+                        .is_err();
                 }
             }
         }
-        if needs_refresh {
-            events.push(refresh(&mut fetcher, api, cfg, cache_file));
+        if needs_refresh && !gone {
+            gone = tx
+                .send(refresh(&mut fetcher, api, cfg, cache_file))
+                .is_err();
         }
-        let gone = events.into_iter().any(|e| tx.send(e).is_err());
         pending.fetch_sub(size, Ordering::SeqCst);
         if gone {
             return;
@@ -513,15 +517,58 @@ mod tests {
     }
 
     #[test]
-    fn worker_make_ready_with_nothing_to_do_does_not_refresh() {
+    fn worker_requests_a_bot_the_card_shows_as_requested() {
         let mut p = pr();
         p.requested_reviewers.push("review-bot".into());
-        let api = FakeApi::ok(&[]);
+        let api = FakeApi::ok(&[r#"{"user":{"id":"U"}}"#, EMPTY, PAGE]);
         let events = run_worker(&api, vec![Request::MakeReady(Box::new(p))]);
-        assert_eq!(events.len(), 1);
-        assert!(
-            matches!(&events[0], Event::ActionDone(Ok(m)) if m == "already ready, review-bot already requested")
+        assert!(matches!(&events[0], Event::ActionDone(Ok(m)) if m == "requested review-bot"));
+        assert!(matches!(&events[1], Event::Loaded { .. }));
+    }
+
+    /// Answers like FakeApi, but notes how many events had reached the board
+    /// by the time the refresh's search query went out.
+    struct Watching<'a> {
+        api: FakeApi,
+        events: &'a Receiver<Event>,
+        seen_at_search: std::cell::Cell<Option<usize>>,
+    }
+
+    impl Graphql for Watching<'_> {
+        fn graphql(
+            &self,
+            query: &str,
+            vars: serde_json::Value,
+        ) -> Result<serde_json::Value, GithubError> {
+            if query.contains("search(") {
+                self.seen_at_search
+                    .set(Some(self.events.try_iter().count()));
+            }
+            self.api.graphql(query, vars)
+        }
+    }
+
+    #[test]
+    fn ready_result_is_sent_before_the_refresh_starts() {
+        let (req_tx, req_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let api = Watching {
+            api: FakeApi::ok(&[r#"{"user":{"id":"U"}}"#, EMPTY, PAGE]),
+            events: &ev_rx,
+            seen_at_search: std::cell::Cell::new(None),
+        };
+        req_tx.send(Request::MakeReady(Box::new(pr()))).unwrap();
+        drop(req_tx);
+        worker(
+            Fetcher::default(),
+            &api,
+            &cfg(),
+            None,
+            &AtomicUsize::new(1),
+            req_rx,
+            ev_tx,
         );
+        assert_eq!(api.seen_at_search.get(), Some(1));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::tui::theme::{
     self, BASE_BG, ERROR_FG, HINT_FG, INVERSE_FG, MUTED_FG, QUESTION_BG, SELECTED_BG, STALE_FG,
     TEXT_FG,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -94,7 +94,7 @@ pub fn render(app: &App, frame: &mut Frame, now: DateTime<Utc>) {
         }
     }
 
-    render_status(app, frame, status, start, visible);
+    render_status(app, frame, status, start, visible, now);
     let bot = app.bot_name.as_deref().unwrap_or("review");
     frame.render_widget(
         Paragraph::new(format!(
@@ -213,13 +213,26 @@ fn render_card(card: &Card, selected: bool, r: Rect, frame: &mut Frame, now: Dat
     frame.render_widget(Paragraph::new(lines).block(block), r);
 }
 
-fn render_status(app: &App, frame: &mut Frame, rect: Rect, start: usize, visible: usize) {
+fn render_status(
+    app: &App,
+    frame: &mut Frame,
+    rect: Rect,
+    start: usize,
+    visible: usize,
+    now: DateTime<Utc>,
+) {
     let mut parts = Vec::new();
     if app.loading {
         parts.push("refreshing…".to_string());
     }
     if let Some(t) = app.last_refresh {
-        parts.push(format!("updated {}", t.format("%H:%M:%S")));
+        parts.push(if !app.cached {
+            format!("updated {}", t.format("%H:%M:%S"))
+        } else if t.date_naive() == now.with_timezone(&Local).date_naive() {
+            format!("cached from {}", t.format("%H:%M"))
+        } else {
+            format!("cached from {}", t.format("%-d %b %H:%M"))
+        });
     }
     if let Some(t) = app.paused_until {
         parts.push(format!("auto-refresh paused until {}", t.format("%H:%M")));
@@ -589,6 +602,22 @@ mod tests {
         app.last_refresh = Some(Local.with_ymd_and_hms(2026, 12, 10, 9, 8, 7).unwrap());
         let s = draw(&app, 140, 20);
         assert!(s.contains("refreshing… · updated 09:08:07"), "{s}");
+    }
+
+    #[test]
+    fn cached_board_says_so_and_gives_the_day_when_not_today() {
+        let mut app = sample();
+        app.on_cached(
+            vec![],
+            Local.with_ymd_and_hms(2026, 12, 9, 17, 30, 0).unwrap(),
+        );
+        let s = draw(&app, 140, 20);
+        assert!(s.contains("cached from 9 Dec 17:30"), "{s}");
+        let today = Local.with_ymd_and_hms(2026, 12, 10, 11, 0, 0).unwrap();
+        app.on_cached(vec![], today);
+        assert!(draw(&app, 140, 20).contains("cached from 11:00"));
+        app.on_loaded(Ok(vec![]), today);
+        assert!(draw(&app, 140, 20).contains("updated 11:00:00"));
     }
 
     #[test]

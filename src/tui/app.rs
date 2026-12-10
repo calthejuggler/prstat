@@ -46,6 +46,8 @@ pub struct App {
     pub message: Option<String>,
     /// PRs the last refresh couldn't see (SSO).
     pub hidden: usize,
+    /// The cards come from the on-disk cache, not a refresh yet.
+    pub cached: bool,
     pub bot_name: Option<String>,
     /// Automatic refresh is held off until then (rate limiting).
     pub paused_until: Option<DateTime<Local>>,
@@ -66,6 +68,7 @@ impl App {
             action_error: None,
             message: None,
             hidden: 0,
+            cached: false,
             bot_name: cfg.bot.as_ref().map(|b| b.name.clone()),
             paused_until: None,
         }
@@ -90,8 +93,12 @@ impl App {
         self.rows.get(self.col).copied().unwrap_or(0)
     }
 
+    /// The selected PR's URL, if it is https: it comes from the API or the
+    /// cache file, and is handed to the browser or the clipboard.
     fn selected_url(&self) -> Option<String> {
-        self.selected().map(|c| c.pr.url.clone())
+        self.selected()
+            .map(|c| c.pr.url.clone())
+            .filter(|u| u.starts_with("https://"))
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
@@ -149,7 +156,9 @@ impl App {
                     self.mode = Mode::ConfirmReady(Box::new(card.pr.clone()));
                 }
             }
-            KeyCode::Char('R') => {
+            // A refresh already running will show the latest; another would
+            // only spend more of the rate limit.
+            KeyCode::Char('R') if !self.loading => {
                 self.loading = true;
                 return Action::Refresh;
             }
@@ -170,6 +179,7 @@ impl App {
             }
         };
         self.error = None;
+        self.cached = false;
         self.last_refresh = Some(now);
         let previous = self.selected_url();
         let mut grouped = vec![Vec::new(); self.columns.len()];
@@ -198,6 +208,7 @@ impl App {
     pub fn on_cached(&mut self, cards: Vec<Card>, fetched_at: DateTime<Local>) {
         self.on_loaded(Ok(cards), fetched_at);
         self.loading = true;
+        self.cached = true;
     }
 
     pub fn on_action_done(&mut self, result: Result<String, String>) {
@@ -493,6 +504,23 @@ mod tests {
         let mut app = loaded();
         let shift_r = KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT);
         assert_eq!(app.on_key(shift_r), Action::Refresh);
+    }
+
+    #[test]
+    fn refresh_key_is_ignored_while_one_is_running() {
+        let mut app = loaded();
+        app.loading = true;
+        assert_eq!(app.on_key(key('R')), Action::None);
+    }
+
+    #[test]
+    fn only_https_urls_are_opened_or_copied() {
+        let mut app = App::new(&cfg());
+        let mut c = card(1, "One", Column::SelfReview, vec![]);
+        c.pr.url = "file:///etc/passwd".into();
+        app.on_loaded(Ok(vec![c]), now());
+        assert_eq!(app.on_key(code(KeyCode::Enter)), Action::None);
+        assert_eq!(app.on_key(key('y')), Action::None);
     }
 
     #[test]
