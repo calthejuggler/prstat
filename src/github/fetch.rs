@@ -114,7 +114,7 @@ fn actor(a: Option<RawActor>) -> Option<Actor> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawReview {
-    state: String,
+    state: RawState,
     submitted_at: Option<DateTime<Utc>>,
     author: Option<RawActor>,
 }
@@ -179,19 +179,30 @@ fn decode<T: DeserializeOwned>(v: Value) -> Result<T, GithubError> {
     serde_json::from_value(v).map_err(|e| GithubError::Decode(e.to_string()))
 }
 
-fn review_state(s: &str) -> Result<ReviewState, GithubError> {
-    Ok(match s {
-        "APPROVED" => ReviewState::Approved,
-        "CHANGES_REQUESTED" => ReviewState::ChangesRequested,
-        "COMMENTED" => ReviewState::Commented,
-        "DISMISSED" => ReviewState::Dismissed,
-        "PENDING" => ReviewState::Pending,
-        other => {
-            return Err(GithubError::Decode(format!(
-                "unknown review state {other:?}"
-            )));
+/// GitHub's review states. Anything newer reads as a comment, which never
+/// changes a verdict, rather than failing the whole refresh.
+#[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum RawState {
+    Approved,
+    ChangesRequested,
+    Commented,
+    Dismissed,
+    Pending,
+    #[serde(other)]
+    Other,
+}
+
+impl From<RawState> for ReviewState {
+    fn from(s: RawState) -> ReviewState {
+        match s {
+            RawState::Approved => ReviewState::Approved,
+            RawState::ChangesRequested => ReviewState::ChangesRequested,
+            RawState::Commented | RawState::Other => ReviewState::Commented,
+            RawState::Dismissed => ReviewState::Dismissed,
+            RawState::Pending => ReviewState::Pending,
         }
-    })
+    }
 }
 
 /// Pulls the remaining pages of one connection on one PR, up to
@@ -228,14 +239,12 @@ fn into_model(api: &dyn Graphql, raw: RawPr) -> Result<PullRequest, GithubError>
     let id = raw.id;
     let reviews = rest(api, &id, "reviews", REVIEW_FIELDS, raw.reviews)?
         .into_iter()
-        .map(|r| {
-            Ok(Review {
-                state: review_state(&r.state)?,
-                submitted_at: r.submitted_at,
-                author: actor(r.author),
-            })
+        .map(|r| Review {
+            state: r.state.into(),
+            submitted_at: r.submitted_at,
+            author: actor(r.author),
         })
-        .collect::<Result<Vec<_>, GithubError>>()?;
+        .collect();
     let threads = rest(api, &id, "reviewThreads", THREAD_FIELDS, raw.review_threads)?
         .into_iter()
         .map(|t| Thread {
@@ -627,13 +636,12 @@ mod tests {
     }
 
     #[test]
-    fn unknown_review_state_is_decode_error() {
+    fn unknown_review_state_does_not_break_the_board() {
+        // A state GitHub adds later reads as a comment: it never changes a verdict.
         let mut page: serde_json::Value = serde_json::from_str(PAGE).unwrap();
         page["search"]["nodes"][0]["reviews"]["nodes"][0]["state"] = json!("WEIRD");
         let api = FakeApi::new(vec![Ok(page)]);
-        assert!(matches!(
-            fetch_prs(&api, &cfg(r#"["a/b"]"#)),
-            Err(GithubError::Decode(_))
-        ));
+        let prs = fetch_prs(&api, &cfg(r#"["a/b"]"#)).unwrap().prs;
+        assert_eq!(prs[0].reviews[0].state, ReviewState::Commented);
     }
 }

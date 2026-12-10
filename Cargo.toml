@@ -2,7 +2,12 @@
 name = "prstat"
 version = "0.1.0"
 edition = "2024"
+# let-chains in edition 2024
+rust-version = "1.88"
 description = "A board of your open pull requests, sorted by what each needs next"
+readme = "README.md"
+keywords = ["github", "pull-requests", "tui", "code-review"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 base64 = "0.23.1"
@@ -18,3 +23,11 @@ ratatui = { version = "0.30.2", default-features = false, features = ["crossterm
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "json"] }
 color-eyre = "0.6.5"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
