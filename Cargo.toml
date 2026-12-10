@@ -6,6 +6,8 @@ edition = "2024"
 rust-version = "1.88"
 description = "A board of your open pull requests, sorted by what each needs next"
 readme = "README.md"
+license = "MIT"
+repository = "https://github.com/calthejuggler/prstat"
 keywords = ["github", "pull-requests", "tui", "code-review"]
 categories = ["command-line-utilities", "development-tools"]
 

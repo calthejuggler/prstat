@@ -21,14 +21,14 @@ works without one too. LFR means "looking for review": waiting on a human.
 ### Nix (flake)
 
 ```sh
-nix run github:<owner>/prstat
+nix run github:calthejuggler/prstat
 ```
 
 Or with Home Manager, which can also write the config file for you. In your
 flake:
 
 ```nix
-inputs.prstat.url = "github:<owner>/prstat";
+inputs.prstat.url = "github:calthejuggler/prstat";
 inputs.prstat.inputs.nixpkgs.follows = "nixpkgs";
 ```
 
@@ -65,7 +65,7 @@ You need Rust 1.88 or newer and a C compiler (on Debian `apt install
 build-essential`, on macOS `xcode-select --install`).
 
 ```sh
-git clone <this repository> prstat
+git clone https://github.com/calthejuggler/prstat
 cd prstat
 cargo install --path .
 ```
@@ -251,3 +251,7 @@ nix flake check          # builds the package and evaluates the Home Manager mod
 GitHub is in `github/`, and tests replay JSON from `tests/fixtures` through a
 fake API instead of calling it. `tui/app.rs` is key handling with no terminal,
 and `tui/view.rs` draws.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

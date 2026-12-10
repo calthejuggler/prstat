@@ -28,6 +28,8 @@
           meta = {
             description = cargoToml.package.description or "A board of your open pull requests";
             mainProgram = "prstat";
+            license = pkgs.lib.licenses.mit;
+            homepage = "https://github.com/calthejuggler/prstat";
           };
         };
         default = prstat;
