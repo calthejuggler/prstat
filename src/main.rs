@@ -45,13 +45,7 @@ fn main() -> Result<()> {
                 print!("{}", list::render_text(&cards, &cfg));
             }
         }
-        None => {
-            // The board arrives in Task 10.
-            print!(
-                "{}",
-                list::render_text(&list::cards(fetch_prs(&client, &cfg)?.prs, &cfg), &cfg)
-            );
-        }
+        None => prstat::tui::run(cfg, client).wrap_err("the board stopped unexpectedly")?,
     }
     Ok(())
 }
