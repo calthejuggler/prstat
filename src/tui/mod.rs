@@ -1,6 +1,7 @@
 //! The interactive board: terminal setup, event loop and the background worker.
 
 pub mod app;
+pub mod theme;
 pub mod view;
 
 use crate::config::Config;

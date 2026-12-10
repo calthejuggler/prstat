@@ -2,12 +2,16 @@
 
 use crate::list::Card;
 use crate::tui::app::{App, Mode};
+use crate::tui::theme::{
+    self, BASE_BG, ERROR_FG, HINT_FG, INVERSE_FG, MUTED_FG, QUESTION_BG, SELECTED_BG, STALE_FG,
+    TEXT_FG,
+};
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 const MIN_COL_WIDTH: u16 = 24;
 const CARD_HEIGHT: u16 = 5;
@@ -63,6 +67,10 @@ fn window(app: &App, width: u16) -> (usize, usize) {
 
 pub fn render(app: &App, frame: &mut Frame, now: DateTime<Utc>) {
     let area = frame.area();
+    frame.render_widget(
+        Block::new().style(Style::new().bg(BASE_BG).fg(TEXT_FG)),
+        area,
+    );
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         if area.width > 0 && area.height > 0 {
             frame.render_widget(Paragraph::new("terminal too small"), area);
@@ -91,7 +99,7 @@ pub fn render(app: &App, frame: &mut Frame, now: DateTime<Utc>) {
         Paragraph::new(format!(
             "hjkl/arrows move  enter open  r ready for {bot}  y copy url  R refresh  ? help  q quit"
         ))
-        .style(Style::new().fg(Color::DarkGray)),
+        .style(Style::new().fg(HINT_FG)),
         hint,
     );
 
@@ -110,13 +118,14 @@ fn render_column(app: &App, ci: usize, rect: Rect, frame: &mut Frame, now: DateT
         app.columns[ci].title(app.bot_name.as_deref()),
         cards.len()
     );
+    let color = theme::column_color(app.columns[ci]);
     let header_style = if active {
         Style::new()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
+            .fg(INVERSE_FG)
+            .bg(color)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::new().add_modifier(Modifier::BOLD)
+        Style::new().fg(color).add_modifier(Modifier::BOLD)
     };
     let [header, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(rect);
     frame.render_widget(
@@ -143,28 +152,34 @@ fn render_column(app: &App, ci: usize, rect: Rect, frame: &mut Frame, now: DateT
 }
 
 fn render_card(card: &Card, selected: bool, r: Rect, frame: &mut Frame, now: DateTime<Utc>) {
-    let border = if selected {
-        Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    let color = theme::column_color(card.class.column);
+    let block = if selected {
+        Block::bordered()
+            .border_type(BorderType::Thick)
+            .border_style(Style::new().fg(color).add_modifier(Modifier::BOLD))
+            .style(Style::new().bg(SELECTED_BG))
     } else {
-        Style::new().fg(Color::DarkGray)
+        Block::bordered().border_style(Style::new().fg(color))
     };
-    let block = Block::bordered().border_style(border);
     let inner = usize::from(block.inner(r).width);
 
     let name = card.pr.repo.rsplit('/').next().unwrap_or(&card.pr.repo);
     let left = format!("{name} #{}", card.pr.number);
     let mut badges: Vec<Span> = Vec::new();
     if card.pr.is_draft {
-        badges.push(Span::styled("draft", Style::new().fg(Color::DarkGray)));
+        badges.push(Span::styled("draft", Style::new().fg(MUTED_FG)));
     }
     if card.class.open_questions > 0 {
         badges.push(Span::styled(
             format!("?{}", card.class.open_questions),
-            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            Style::new()
+                .fg(INVERSE_FG)
+                .bg(QUESTION_BG)
+                .add_modifier(Modifier::BOLD),
         ));
     }
     if card.class.stale_review {
-        badges.push(Span::styled("stale", Style::new().fg(Color::Magenta)));
+        badges.push(Span::styled("stale", Style::new().fg(STALE_FG)));
     }
     let badge_width: usize = badges
         .iter()
@@ -191,7 +206,7 @@ fn render_card(card: &Card, selected: bool, r: Rect, frame: &mut Frame, now: Dat
         Line::from(truncate(&card.pr.title, inner)),
         Line::styled(
             truncate(&facts.join(" · "), inner),
-            Style::new().fg(Color::Gray),
+            Style::new().fg(MUTED_FG),
         ),
     ];
     frame.render_widget(Paragraph::new(lines).block(block), r);
@@ -201,7 +216,8 @@ fn render_status(app: &App, frame: &mut Frame, rect: Rect, start: usize, visible
     let mut parts = Vec::new();
     if app.loading {
         parts.push("refreshing…".to_string());
-    } else if let Some(t) = app.last_refresh {
+    }
+    if let Some(t) = app.last_refresh {
         parts.push(format!("updated {}", t.format("%H:%M:%S")));
     }
     if let Some(t) = app.paused_until {
@@ -212,7 +228,7 @@ fn render_status(app: &App, frame: &mut Frame, rect: Rect, start: usize, visible
     }
     let mut spans = Vec::new();
     if let Some(e) = &app.error {
-        spans.push(Span::styled(e.clone(), Style::new().fg(Color::Red)));
+        spans.push(Span::styled(e.clone(), Style::new().fg(ERROR_FG)));
         if !parts.is_empty() {
             spans.push(Span::raw(" · "));
         }
@@ -255,7 +271,11 @@ fn render_confirm(app: &App, frame: &mut Frame, area: Rect) {
     let r = centered(area, width, 3);
     frame.render_widget(Clear, r);
     frame.render_widget(
-        Paragraph::new(text).block(Block::bordered().title(" Confirm ")),
+        Paragraph::new(text).block(
+            Block::bordered()
+                .title(" Confirm ")
+                .style(Style::new().bg(SELECTED_BG).fg(TEXT_FG)),
+        ),
         r,
     );
 }
@@ -277,7 +297,11 @@ fn render_help(frame: &mut Frame, area: Rect) {
     let r = centered(area, 46, height);
     frame.render_widget(Clear, r);
     frame.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title(" Keys ")),
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .title(" Keys ")
+                .style(Style::new().bg(SELECTED_BG).fg(TEXT_FG)),
+        ),
         r,
     );
 }
@@ -289,6 +313,7 @@ mod tests {
     use crate::list::testutil::card;
     use crate::model::testutil::cfg;
     use crate::tui::app::{App, Mode};
+    use crate::tui::theme;
     use chrono::{Local, TimeDelta, TimeZone};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -470,6 +495,92 @@ mod tests {
             let _ = draw(&confirm, w, h);
         }
         assert!(draw(&sample(), 20, 5).contains("terminal too small"));
+    }
+
+    fn buffer(app: &App, w: u16, h: u16) -> ratatui::buffer::Buffer {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| render(app, f, now())).unwrap();
+        t.backend().buffer().clone()
+    }
+
+    /// Position of the first cell whose symbol starts `text`.
+    fn find(buf: &ratatui::buffer::Buffer, text: &str) -> (u16, u16) {
+        let first = text.chars().next().unwrap().to_string();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                if buf[(x, y)].symbol() == first {
+                    let rest: String = (0..text.chars().count() as u16)
+                        .take_while(|i| x + i < buf.area.width)
+                        .map(|i| buf[(x + i, y)].symbol().to_string())
+                        .collect();
+                    if rest == text {
+                        return (x, y);
+                    }
+                }
+            }
+        }
+        panic!("{text:?} not on screen");
+    }
+
+    #[test]
+    fn paints_its_own_background() {
+        let buf = buffer(&sample(), 140, 20);
+        assert_eq!(buf[(139, 19)].bg, theme::BASE_BG);
+        assert_eq!(buf[(70, 10)].bg, theme::BASE_BG);
+    }
+
+    #[test]
+    fn headers_use_column_colours_and_invert_when_selected() {
+        let app = sample();
+        let buf = buffer(&app, 140, 20);
+        let sel = find(&buf, "Self-review");
+        assert_eq!(buf[sel].bg, theme::column_color(Column::SelfReview));
+        assert_eq!(buf[sel].fg, theme::INVERSE_FG);
+        let fix = find(&buf, "Fix comments");
+        assert_eq!(buf[fix].fg, theme::column_color(Column::FixComments));
+        assert_eq!(buf[fix].bg, theme::BASE_BG);
+    }
+
+    #[test]
+    fn cards_use_column_colour_and_selection_is_not_colour_only() {
+        let buf = buffer(&sample(), 140, 20);
+        let (x, y) = find(&buf, "api #6134");
+        let corner = (x - 1, y - 1);
+        assert_eq!(buf[corner].symbol(), "┌");
+        assert_eq!(buf[corner].fg, theme::column_color(Column::FixComments));
+        let (sx, sy) = find(&buf, "r #1");
+        assert_eq!(
+            buf[(sx - 1, sy - 1)].symbol(),
+            "┏",
+            "selected card has a thick border"
+        );
+        assert_eq!(buf[(sx, sy)].bg, theme::SELECTED_BG);
+    }
+
+    #[test]
+    fn reasons_line_is_visible() {
+        let buf = buffer(&sample(), 140, 20);
+        let pos = find(&buf, "2 threads");
+        assert_eq!(buf[pos].fg, theme::MUTED_FG);
+    }
+
+    #[test]
+    fn status_shows_refreshing_and_age_together() {
+        let mut app = sample();
+        app.loading = true;
+        app.last_refresh = Some(Local.with_ymd_and_hms(2026, 12, 10, 9, 8, 7).unwrap());
+        let s = draw(&app, 140, 20);
+        assert!(s.contains("refreshing… · updated 09:08:07"), "{s}");
+    }
+
+    #[test]
+    fn popups_use_theme_colours() {
+        let mut app = sample();
+        app.mode = Mode::Help;
+        let buf = buffer(&app, 140, 30);
+        let pos = find(&buf, "Refresh now");
+        assert_eq!(buf[pos].bg, theme::SELECTED_BG);
+        assert_eq!(buf[pos].fg, theme::TEXT_FG);
     }
 
     #[test]
