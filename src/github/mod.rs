@@ -6,7 +6,7 @@ pub mod fetch;
 
 pub use actions::{Done, make_ready};
 pub use client::{Client, GithubError, Graphql, resolve_token};
-pub use fetch::{Fetched, Fetcher, RateLimit, fetch_prs};
+pub use fetch::{Fetched, Fetcher, RateLimit, fetch_prs, needs_comments};
 
 #[cfg(test)]
 pub mod testutil {

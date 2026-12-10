@@ -1,10 +1,11 @@
 //! The last fetched PRs, kept on disk so the board isn't empty while the
 //! first refresh runs.
 //!
-//! The raw PRs are stored, not the columns, so a change to the bot settings
-//! applies as soon as the board opens. The cache is keyed on where prstat
-//! looks (`repos` and `api_url`); after changing those it is ignored until the
-//! next fetch replaces it. It holds PR titles and comment text, so it is
+//! The raw PRs are stored, not the columns, so most bot setting changes apply
+//! as soon as the board opens. The cache is keyed on where prstat looks
+//! (`repos` and `api_url`) and on whether comments were fetched, which only
+//! happens with a bot marker set; after changing those it is ignored until
+//! the next fetch replaces it. It holds PR titles and comment text, so it is
 //! written readable by the user only.
 
 use crate::config::{Config, RepoSpec};
@@ -60,7 +61,12 @@ pub fn cache_key(cfg: &Config) -> String {
             RepoSpec::Owner(o) => format!("{o}/*"),
         })
         .collect();
-    format!("{} {}", cfg.api_url, repos.join(","))
+    let comments = if crate::github::needs_comments(cfg) {
+        " +comments"
+    } else {
+        ""
+    };
+    format!("{} {}{comments}", cfg.api_url, repos.join(","))
 }
 
 /// The cached snapshot for `key`, or `None` if there is no usable one.
@@ -68,6 +74,15 @@ pub fn load(path: &Path, key: &str) -> Option<Snapshot> {
     let text = std::fs::read_to_string(path).ok()?;
     let snap: Snapshot = serde_json::from_str(&text).ok()?;
     (snap.version == VERSION && snap.key == key).then_some(snap)
+}
+
+/// Saves `prs` for `cfg`'s cache key. Losing the cache only costs a slower
+/// next start, so a failed write is ignored.
+pub fn store(path: &Path, cfg: &Config, prs: &[PullRequest]) {
+    let _ = save(
+        path,
+        &Snapshot::new(cache_key(cfg), Utc::now(), prs.to_vec()),
+    );
 }
 
 /// Writes atomically (temp file, then rename) with owner-only permissions.
@@ -170,5 +185,13 @@ mod tests {
         assert_eq!(cache_key(&a), cache_key(&b));
         assert_ne!(cache_key(&a), cache_key(&c));
         assert_ne!(cache_key(&a), cache_key(&Config::default()));
+    }
+
+    #[test]
+    fn key_changes_when_comments_start_being_fetched() {
+        // A cache saved without comments can't show bot status or questions.
+        let plain = Config::from_toml("[bot]\nlogin = \"x\"").unwrap();
+        let marked = Config::from_toml("[bot]\nlogin = \"x\"\nquestion_marker = \"q\"").unwrap();
+        assert_ne!(cache_key(&plain), cache_key(&marked));
     }
 }

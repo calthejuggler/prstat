@@ -1,8 +1,9 @@
 use clap::{Parser, Subcommand};
 use color_eyre::Result;
 use color_eyre::eyre::WrapErr;
+use prstat::cache;
 use prstat::config::Config;
-use prstat::github::{Client, fetch_prs, resolve_token};
+use prstat::github::{Client, Fetcher, resolve_token};
 use prstat::list;
 use std::path::PathBuf;
 
@@ -39,7 +40,19 @@ fn main() -> Result<()> {
     let client = Client::new(&cfg.api_url, resolve_token(&cfg.api_url)?);
     match cli.command {
         Some(Command::List { json }) => {
-            let fetched = fetch_prs(&client, &cfg).wrap_err("could not fetch pull requests")?;
+            // The cache only sizes the request here; the output is always fresh.
+            let cache_file = cache::default_path();
+            let cached = cache_file
+                .as_deref()
+                .and_then(|p| cache::load(p, &cache::cache_key(&cfg)));
+            let mut fetcher =
+                cached.map_or_else(Fetcher::default, |c| Fetcher::expecting(c.prs.len() as u64));
+            let fetched = fetcher
+                .fetch(&client, &cfg)
+                .wrap_err("could not fetch pull requests")?;
+            if let Some(path) = &cache_file {
+                cache::store(path, &cfg, &fetched.prs);
+            }
             if fetched.hidden > 0 {
                 eprintln!(
                     "prstat: {} PR(s) hidden: no access (check the token's SSO authorization)",

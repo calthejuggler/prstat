@@ -67,7 +67,8 @@ pub fn search_string(cfg: &Config) -> String {
     parts.join(" ")
 }
 
-fn needs_comments(cfg: &Config) -> bool {
+/// Whether a bot marker needs PR comments, which are only fetched then.
+pub fn needs_comments(cfg: &Config) -> bool {
     cfg.bot
         .as_ref()
         .is_some_and(|b| b.status_marker.is_some() || b.question_marker.is_some())

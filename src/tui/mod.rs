@@ -129,9 +129,7 @@ fn refresh(
     match fetcher.fetch(api, cfg) {
         Ok(f) => {
             if let Some(path) = cache_file {
-                // Losing the cache only costs a slower next start, so a failed write is ignored.
-                let snap = cache::Snapshot::new(cache::cache_key(cfg), Utc::now(), f.prs.clone());
-                let _ = cache::save(path, &snap);
+                cache::store(path, cfg, &f.prs);
             }
             Event::Loaded {
                 pause_until: f
