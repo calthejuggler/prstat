@@ -35,23 +35,46 @@
 
       homeManagerModules.default = import ./nix/hm-module.nix self;
 
-      checks = forAllSystems (pkgs: {
-        # Nix-shaped settings must render to the TOML keys the binary parses.
-        hm-config =
-          let
-            rendered = (pkgs.formats.toml { }).generate "config.toml" {
-              repos = [ "a/b" ];
-              bot.login = "x";
-              reviewers.ignore = [ "y" ];
-            };
-          in
-          pkgs.runCommand "prstat-hm-config-check" { } ''
-            grep -F 'repos = ["a/b"]' ${rendered}
-            grep -F 'login = "x"' ${rendered}
-            grep -F 'ignore = ["y"]' ${rendered}
-            touch $out
-          '';
-      });
+      checks = forAllSystems (
+        pkgs:
+        let
+          inherit (pkgs) lib;
+          # The Home Manager module, evaluated with just the two options it sets.
+          hm = lib.evalModules {
+            specialArgs = { inherit pkgs; };
+            modules = [
+              (import ./nix/hm-module.nix self)
+              {
+                options.home.packages = lib.mkOption { type = lib.types.listOf lib.types.package; };
+                options.xdg.configFile = lib.mkOption { type = lib.types.attrsOf lib.types.attrs; };
+                config.programs.prstat = {
+                  enable = true;
+                  settings = {
+                    repos = [ "a/b" ];
+                    bot.login = "x";
+                    reviewers.ignore = [ "y" ];
+                  };
+                };
+              }
+            ];
+          };
+          rendered = hm.config.xdg.configFile."prstat/config.toml".source;
+        in
+        {
+          # Builds the package, which runs the test suite.
+          package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+          # The module installs the package and writes settings as the TOML
+          # keys the binary parses.
+          hm-module =
+            assert lib.length hm.config.home.packages == 1;
+            pkgs.runCommand "prstat-hm-module-check" { } ''
+              grep -F 'repos = ["a/b"]' ${rendered}
+              grep -F 'login = "x"' ${rendered}
+              grep -F 'ignore = ["y"]' ${rendered}
+              touch $out
+            '';
+        }
+      );
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt);
 
