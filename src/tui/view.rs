@@ -1,0 +1,466 @@
+//! Drawing the board.
+
+use crate::list::Card;
+use crate::tui::app::{App, Mode};
+use chrono::{DateTime, Utc};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, Paragraph};
+
+const MIN_COL_WIDTH: u16 = 24;
+const CARD_HEIGHT: u16 = 5;
+const MIN_WIDTH: u16 = 24;
+const MIN_HEIGHT: u16 = 6;
+
+const HELP: &[(&str, &str)] = &[
+    ("h l / ← →", "Move between columns"),
+    ("j k / ↓ ↑", "Move within a column"),
+    ("g G", "Top / bottom of column"),
+    ("enter o", "Open the PR in the browser"),
+    ("r", "Ready for review (asks first)"),
+    ("y", "Copy the PR URL"),
+    ("R", "Refresh now"),
+    ("?", "Help"),
+    ("q ctrl-c", "Quit"),
+];
+
+/// Short age: `<1m`, `5m`, `3h`, `2d`.
+pub fn age(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let mins = (now - since).num_minutes();
+    match mins {
+        ..1 => "<1m".into(),
+        1..60 => format!("{mins}m"),
+        60..1440 => format!("{}h", mins / 60),
+        _ => format!("{}d", mins / 1440),
+    }
+}
+
+fn truncate(s: &str, width: usize) -> String {
+    if s.chars().count() <= width {
+        s.to_string()
+    } else if width == 0 {
+        String::new()
+    } else {
+        let mut t: String = s.chars().take(width - 1).collect();
+        t.push('…');
+        t
+    }
+}
+
+/// The window of column indices to show: as many as fit, always including the selected one.
+fn window(app: &App, width: u16) -> (usize, usize) {
+    let n = app.columns.len().max(1);
+    let visible = usize::from((width / MIN_COL_WIDTH).max(1)).min(n);
+    let start = if app.col < visible {
+        0
+    } else {
+        app.col + 1 - visible
+    };
+    (start, visible)
+}
+
+pub fn render(app: &App, frame: &mut Frame, now: DateTime<Utc>) {
+    let area = frame.area();
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        if area.width > 0 && area.height > 0 {
+            frame.render_widget(Paragraph::new("terminal too small"), area);
+        }
+        return;
+    }
+    let [board, status, hint] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    let (start, visible) = window(app, board.width);
+    let cols = Layout::horizontal(vec![Constraint::Ratio(1, visible as u32); visible]).split(board);
+    for (slot, rect) in cols.iter().enumerate() {
+        let ci = start + slot;
+        if ci < app.columns.len() {
+            render_column(app, ci, *rect, frame, now);
+        }
+    }
+
+    render_status(app, frame, status, start, visible);
+    let bot = app.bot_name.as_deref().unwrap_or("review");
+    frame.render_widget(
+        Paragraph::new(format!(
+            "hjkl/arrows move  enter open  r ready for {bot}  y copy url  R refresh  ? help  q quit"
+        ))
+        .style(Style::new().fg(Color::DarkGray)),
+        hint,
+    );
+
+    match app.mode {
+        Mode::ConfirmReady => render_confirm(app, frame, area),
+        Mode::Help => render_help(frame, area),
+        Mode::Normal => {}
+    }
+}
+
+fn render_column(app: &App, ci: usize, rect: Rect, frame: &mut Frame, now: DateTime<Utc>) {
+    let cards = &app.cards[ci];
+    let active = ci == app.col;
+    let title = format!(
+        "{} ({})",
+        app.columns[ci].title(app.bot_name.as_deref()),
+        cards.len()
+    );
+    let header_style = if active {
+        Style::new()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().add_modifier(Modifier::BOLD)
+    };
+    let [header, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(rect);
+    frame.render_widget(
+        Paragraph::new(truncate(&title, usize::from(header.width))).style(header_style),
+        header,
+    );
+
+    let fit = usize::from(body.height / CARD_HEIGHT);
+    if fit == 0 {
+        return;
+    }
+    let row = app.rows[ci];
+    let offset = if row >= fit { row + 1 - fit } else { 0 };
+    for (i, card) in cards.iter().enumerate().skip(offset).take(fit) {
+        let y = body.y + CARD_HEIGHT * u16::try_from(i - offset).unwrap_or(0);
+        let r = Rect {
+            x: body.x,
+            y,
+            width: body.width,
+            height: CARD_HEIGHT,
+        };
+        render_card(card, active && i == row, r, frame, now);
+    }
+}
+
+fn render_card(card: &Card, selected: bool, r: Rect, frame: &mut Frame, now: DateTime<Utc>) {
+    let border = if selected {
+        Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(Color::DarkGray)
+    };
+    let block = Block::bordered().border_style(border);
+    let inner = usize::from(block.inner(r).width);
+
+    let name = card.pr.repo.rsplit('/').next().unwrap_or(&card.pr.repo);
+    let left = format!("{name} #{}", card.pr.number);
+    let mut badges: Vec<Span> = Vec::new();
+    if card.pr.is_draft {
+        badges.push(Span::styled("draft", Style::new().fg(Color::DarkGray)));
+    }
+    if card.class.open_questions > 0 {
+        badges.push(Span::styled(
+            format!("?{}", card.class.open_questions),
+            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if card.class.stale_review {
+        badges.push(Span::styled("stale", Style::new().fg(Color::Magenta)));
+    }
+    let badge_width: usize = badges
+        .iter()
+        .map(|b| b.content.chars().count())
+        .sum::<usize>()
+        + badges.len().saturating_sub(1);
+    let left = truncate(&left, inner.saturating_sub(badge_width + 1).max(1));
+    let pad = inner.saturating_sub(left.chars().count() + badge_width);
+    let mut first = vec![
+        Span::styled(left, Style::new().add_modifier(Modifier::BOLD)),
+        Span::raw(" ".repeat(pad)),
+    ];
+    for (i, b) in badges.into_iter().enumerate() {
+        if i > 0 {
+            first.push(Span::raw(" "));
+        }
+        first.push(b);
+    }
+
+    let mut facts: Vec<String> = card.class.reasons.iter().map(ToString::to_string).collect();
+    facts.push(age(card.pr.updated_at, now));
+    let lines = vec![
+        Line::from(first),
+        Line::from(truncate(&card.pr.title, inner)),
+        Line::styled(
+            truncate(&facts.join(" · "), inner),
+            Style::new().fg(Color::Gray),
+        ),
+    ];
+    frame.render_widget(Paragraph::new(lines).block(block), r);
+}
+
+fn render_status(app: &App, frame: &mut Frame, rect: Rect, start: usize, visible: usize) {
+    if let Some(e) = &app.error {
+        frame.render_widget(
+            Paragraph::new(e.as_str()).style(Style::new().fg(Color::Red)),
+            rect,
+        );
+        return;
+    }
+    let mut parts = Vec::new();
+    if app.loading {
+        parts.push("refreshing…".to_string());
+    } else if let Some(t) = app.last_refresh {
+        parts.push(format!("updated {}", t.format("%H:%M:%S")));
+    }
+    if let Some(t) = app.paused_until {
+        parts.push(format!("auto-refresh paused until {}", t.format("%H:%M")));
+    }
+    if let Some(m) = &app.message {
+        parts.push(m.clone());
+    }
+    let left_more = start;
+    let right_more = app.columns.len().saturating_sub(start + visible);
+    let mut more = Vec::new();
+    if left_more > 0 {
+        more.push(format!("‹ {left_more} more"));
+    }
+    if right_more > 0 {
+        more.push(format!("{right_more} more ›"));
+    }
+    let [l, r] = Layout::horizontal([Constraint::Min(0), Constraint::Length(20)]).areas(rect);
+    frame.render_widget(Paragraph::new(parts.join(" · ")), l);
+    frame.render_widget(Paragraph::new(more.join("  ")).right_aligned(), r);
+}
+
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let w = width.min(area.width);
+    let h = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+fn render_confirm(app: &App, frame: &mut Frame, area: Rect) {
+    let Some(card) = app.selected() else { return };
+    let target = format!("{}#{}", card.pr.repo, card.pr.number);
+    let text = match &app.bot_name {
+        Some(bot) => format!("Mark {target} ready and request {bot}? (y/n)"),
+        None => format!("Mark {target} ready for review? (y/n)"),
+    };
+    let width = u16::try_from(text.chars().count() + 4).unwrap_or(u16::MAX);
+    let r = centered(area, width, 3);
+    frame.render_widget(Clear, r);
+    frame.render_widget(
+        Paragraph::new(text).block(Block::bordered().title(" Confirm ")),
+        r,
+    );
+}
+
+fn render_help(frame: &mut Frame, area: Rect) {
+    let lines: Vec<Line> = HELP
+        .iter()
+        .map(|(k, d)| {
+            Line::from(vec![
+                Span::styled(
+                    format!("{k:<12}"),
+                    Style::new().add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(*d),
+            ])
+        })
+        .collect();
+    let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
+    let r = centered(area, 46, height);
+    frame.render_widget(Clear, r);
+    frame.render_widget(
+        Paragraph::new(lines).block(Block::bordered().title(" Keys ")),
+        r,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classify::{Column, Reason};
+    use crate::list::testutil::card;
+    use crate::model::testutil::cfg;
+    use crate::tui::app::{App, Mode};
+    use chrono::{Local, TimeDelta, TimeZone};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap()
+    }
+
+    fn draw(app: &App, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| render(app, f, now())).unwrap();
+        let buf = t.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn app_with(cards: Vec<crate::list::Card>) -> App {
+        let mut app = App::new(&cfg());
+        app.on_loaded(
+            Ok(cards),
+            Local.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap(),
+        );
+        app
+    }
+
+    fn sample() -> App {
+        let a = card(1, "Alpha", Column::SelfReview, vec![Reason::Draft]);
+        let mut b = card(
+            6134,
+            "cache purge metrics",
+            Column::FixComments,
+            vec![Reason::OpenThreads(2), Reason::ApprovedBy("sam".into())],
+        );
+        b.pr.repo = "acme/api".into();
+        b.pr.updated_at = now() - TimeDelta::hours(3);
+        b.class.open_questions = 1;
+        app_with(vec![a, b])
+    }
+
+    #[test]
+    fn shows_all_column_headers_wide() {
+        let s = draw(&sample(), 140, 20);
+        for t in [
+            "Self-review (1)",
+            "Waiting for review-bot (0)",
+            "Fix comments (1)",
+            "LFR (0)",
+            "Ready to merge (0)",
+        ] {
+            assert!(s.contains(t), "{t}\n{s}");
+        }
+    }
+
+    #[test]
+    fn card_shows_repo_number_title_reasons_badges() {
+        let s = draw(&sample(), 140, 20);
+        assert!(s.contains("api #6134"), "{s}");
+        assert!(!s.contains("acme/api #6134"));
+        assert!(s.contains("?1"));
+        assert!(s.contains("cache purge"));
+        assert!(s.contains("2 threads · ✓ sam · 3h"), "{s}");
+        assert!(s.contains("draft"));
+    }
+
+    #[test]
+    fn long_title_is_truncated() {
+        let app = app_with(vec![card(1, &"x".repeat(200), Column::SelfReview, vec![])]);
+        let s = draw(&app, 140, 20);
+        assert!(s.contains('…'), "{s}");
+        assert_eq!(s.lines().count(), 20);
+    }
+
+    #[test]
+    fn narrow_shows_window_with_selected_column() {
+        let mut app = sample();
+        app.col = app.columns.iter().position(|c| *c == Column::Lfr).unwrap();
+        let s = draw(&app, 50, 20);
+        assert!(s.contains("LFR"), "{s}");
+        assert!(!s.contains("Self-review"), "{s}");
+        assert!(s.contains("more"), "{s}");
+    }
+
+    #[test]
+    fn column_scrolls_to_selection() {
+        let cards = (0..20)
+            .map(|i| {
+                let mut c = card(100 + i, "T", Column::SelfReview, vec![]);
+                c.pr.updated_at = now() - TimeDelta::minutes(i as i64);
+                c
+            })
+            .collect();
+        let mut app = app_with(cards);
+        app.rows[0] = 19;
+        let s = draw(&app, 140, 20);
+        assert!(s.contains("#119"), "{s}");
+        assert!(!s.contains("#100 "), "{s}");
+    }
+
+    #[test]
+    fn status_line_states() {
+        let mut app = App::new(&cfg());
+        assert!(draw(&app, 140, 20).contains("refreshing…"));
+        app.loading = false;
+        app.last_refresh = Some(Local.with_ymd_and_hms(2026, 12, 10, 9, 8, 7).unwrap());
+        assert!(draw(&app, 140, 20).contains("updated 09:08:07"));
+        app.message = Some("copied".into());
+        assert!(draw(&app, 140, 20).contains("copied"));
+        app.paused_until = Some(Local.with_ymd_and_hms(2026, 12, 10, 14, 32, 0).unwrap());
+        assert!(draw(&app, 140, 20).contains("auto-refresh paused until 14:32"));
+        app.error = Some("network error: down".into());
+        assert!(draw(&app, 140, 20).contains("network error: down"));
+    }
+
+    #[test]
+    fn key_hint_names_bot() {
+        assert!(draw(&sample(), 140, 20).contains("r ready for review-bot"));
+        let mut c = cfg();
+        c.bot = None;
+        assert!(draw(&App::new(&c), 140, 20).contains("r ready for review"));
+    }
+
+    #[test]
+    fn confirm_popup() {
+        let mut app = sample();
+        app.mode = Mode::ConfirmReady;
+        let s = draw(&app, 140, 20);
+        assert!(
+            s.contains("Mark o/r#1 ready and request review-bot? (y/n)"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn help_popup() {
+        let mut app = sample();
+        app.mode = Mode::Help;
+        assert!(draw(&app, 140, 30).contains("Refresh now"));
+    }
+
+    #[test]
+    fn tiny_terminal_does_not_panic() {
+        for (w, h) in [
+            (0, 0),
+            (1, 1),
+            (10, 3),
+            (23, 5),
+            (24, 6),
+            (200, 2),
+            (30, 40),
+        ] {
+            let _ = draw(&sample(), w, h);
+            let _ = draw(&App::new(&cfg()), w, h);
+            let mut help = sample();
+            help.mode = Mode::Help;
+            let _ = draw(&help, w, h);
+            let mut confirm = sample();
+            confirm.mode = Mode::ConfirmReady;
+            let _ = draw(&confirm, w, h);
+        }
+        assert!(draw(&sample(), 20, 5).contains("terminal too small"));
+    }
+
+    #[test]
+    fn age_formats() {
+        assert_eq!(age(now() - TimeDelta::seconds(30), now()), "<1m");
+        assert_eq!(age(now() - TimeDelta::minutes(5), now()), "5m");
+        assert_eq!(age(now() - TimeDelta::hours(3), now()), "3h");
+        assert_eq!(age(now() - TimeDelta::hours(50), now()), "2d");
+        assert_eq!(age(now() + TimeDelta::minutes(5), now()), "<1m");
+    }
+}
