@@ -1,0 +1,425 @@
+//! Board state and key handling. Pure: no terminal, no network.
+
+use crate::classify::Column;
+use crate::config::Config;
+use crate::list::{Card, visible_columns};
+use crate::model::PullRequest;
+use chrono::{DateTime, Local};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Mode {
+    Normal,
+    ConfirmReady,
+    Help,
+}
+
+/// What the event loop should do after a key press.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    None,
+    Quit,
+    Open(String),
+    Copy(String),
+    Refresh,
+    MakeReady(Box<PullRequest>),
+}
+
+pub struct App {
+    /// Visible columns; Waiting is omitted when no bot is configured.
+    pub columns: Vec<Column>,
+    /// Cards per visible column, parallel to `columns`.
+    pub cards: Vec<Vec<Card>>,
+    pub col: usize,
+    /// Selected row in each column.
+    pub rows: Vec<usize>,
+    pub mode: Mode,
+    pub loading: bool,
+    pub last_refresh: Option<DateTime<Local>>,
+    pub error: Option<String>,
+    /// Transient note, cleared by the next key.
+    pub message: Option<String>,
+    pub bot_name: Option<String>,
+    /// Automatic refresh is held off until then (rate limiting).
+    pub paused_until: Option<DateTime<Local>>,
+}
+
+impl App {
+    pub fn new(cfg: &Config) -> App {
+        let columns = visible_columns(cfg);
+        App {
+            cards: vec![Vec::new(); columns.len()],
+            rows: vec![0; columns.len()],
+            columns,
+            col: 0,
+            mode: Mode::Normal,
+            loading: true,
+            last_refresh: None,
+            error: None,
+            message: None,
+            bot_name: cfg.bot.as_ref().map(|b| b.name.clone()),
+            paused_until: None,
+        }
+    }
+
+    pub fn selected(&self) -> Option<&Card> {
+        self.cards.get(self.col)?.get(*self.rows.get(self.col)?)
+    }
+
+    fn column_len(&self) -> usize {
+        self.cards.get(self.col).map_or(0, Vec::len)
+    }
+
+    fn set_row(&mut self, row: usize) {
+        let last = self.column_len().saturating_sub(1);
+        if let Some(r) = self.rows.get_mut(self.col) {
+            *r = row.min(last);
+        }
+    }
+
+    fn row(&self) -> usize {
+        self.rows.get(self.col).copied().unwrap_or(0)
+    }
+
+    fn selected_url(&self) -> Option<String> {
+        self.selected().map(|c| c.pr.url.clone())
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) -> Action {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Action::Quit;
+        }
+        match self.mode {
+            Mode::Help => {
+                self.mode = Mode::Normal;
+                Action::None
+            }
+            Mode::ConfirmReady => {
+                self.mode = Mode::Normal;
+                match (key.code, self.selected()) {
+                    (KeyCode::Char('y'), Some(card)) => {
+                        let pr = Box::new(card.pr.clone());
+                        self.loading = true;
+                        Action::MakeReady(pr)
+                    }
+                    _ => Action::None,
+                }
+            }
+            Mode::Normal => {
+                self.message = None;
+                self.normal_key(key)
+            }
+        }
+    }
+
+    fn normal_key(&mut self, key: KeyEvent) -> Action {
+        match key.code {
+            KeyCode::Char('h') | KeyCode::Left => self.col = self.col.saturating_sub(1),
+            KeyCode::Char('l') | KeyCode::Right => {
+                self.col = (self.col + 1).min(self.columns.len().saturating_sub(1));
+            }
+            KeyCode::Char('j') | KeyCode::Down => self.set_row(self.row() + 1),
+            KeyCode::Char('k') | KeyCode::Up => self.set_row(self.row().saturating_sub(1)),
+            KeyCode::Char('g') => self.set_row(0),
+            KeyCode::Char('G') => self.set_row(usize::MAX),
+            KeyCode::Enter | KeyCode::Char('o') => {
+                return self.selected_url().map_or(Action::None, Action::Open);
+            }
+            KeyCode::Char('y') => {
+                return match self.selected_url() {
+                    Some(url) => {
+                        self.message = Some("copied".into());
+                        Action::Copy(url)
+                    }
+                    None => Action::None,
+                };
+            }
+            KeyCode::Char('r') if self.selected().is_some() => self.mode = Mode::ConfirmReady,
+            KeyCode::Char('R') => {
+                self.loading = true;
+                return Action::Refresh;
+            }
+            KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('q') => return Action::Quit,
+            _ => {}
+        }
+        Action::None
+    }
+
+    pub fn on_loaded(&mut self, result: Result<Vec<Card>, String>, now: DateTime<Local>) {
+        self.loading = false;
+        let cards = match result {
+            Ok(c) => c,
+            Err(e) => {
+                self.error = Some(e);
+                return;
+            }
+        };
+        self.error = None;
+        self.last_refresh = Some(now);
+        let previous = self.selected_url();
+        let mut grouped = vec![Vec::new(); self.columns.len()];
+        for card in cards {
+            if let Some(i) = self.columns.iter().position(|c| *c == card.class.column) {
+                grouped[i].push(card);
+            }
+        }
+        self.cards = grouped;
+        let found = previous.and_then(|url| {
+            self.cards
+                .iter()
+                .enumerate()
+                .find_map(|(ci, col)| col.iter().position(|c| c.pr.url == url).map(|ri| (ci, ri)))
+        });
+        if let Some((ci, ri)) = found {
+            self.col = ci;
+            self.rows[ci] = ri;
+        }
+        for ci in 0..self.cards.len() {
+            self.rows[ci] = self.rows[ci].min(self.cards[ci].len().saturating_sub(1));
+        }
+    }
+
+    pub fn on_action_done(&mut self, result: Result<String, String>) {
+        match result {
+            Ok(m) => self.message = Some(m),
+            Err(e) => {
+                self.error = Some(e);
+                self.loading = false;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classify::{Column, Reason};
+    use crate::list::testutil::card;
+    use crate::model::testutil::cfg;
+    use chrono::TimeZone;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    fn code(k: KeyCode) -> KeyEvent {
+        KeyEvent::new(k, KeyModifiers::NONE)
+    }
+
+    fn ctrl_c() -> KeyEvent {
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+    }
+
+    fn now() -> DateTime<Local> {
+        Local.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap()
+    }
+
+    /// Three cards in Self-review (#1-#3) and one in Fix comments (#4).
+    fn loaded() -> App {
+        let mut app = App::new(&cfg());
+        app.on_loaded(
+            Ok(vec![
+                card(1, "One", Column::SelfReview, vec![Reason::Draft]),
+                card(2, "Two", Column::SelfReview, vec![]),
+                card(3, "Three", Column::SelfReview, vec![]),
+                card(4, "Four", Column::FixComments, vec![]),
+            ]),
+            now(),
+        );
+        app
+    }
+
+    fn selected(app: &App) -> u64 {
+        app.selected().unwrap().pr.number
+    }
+
+    #[test]
+    fn starts_loading_with_all_columns() {
+        let app = App::new(&cfg());
+        assert!(app.loading);
+        assert_eq!(app.columns, Column::ALL.to_vec());
+        assert_eq!(app.cards.len(), 5);
+        assert!(app.selected().is_none());
+    }
+
+    #[test]
+    fn hides_waiting_column_without_bot() {
+        let mut c = cfg();
+        c.bot = None;
+        let app = App::new(&c);
+        assert_eq!(app.columns.len(), 4);
+        assert!(!app.columns.contains(&Column::WaitingForBot));
+    }
+
+    #[test]
+    fn vim_and_arrow_movement() {
+        let mut app = loaded();
+        assert_eq!(selected(&app), 1);
+        app.on_key(key('l'));
+        app.on_key(key('l'));
+        assert_eq!(app.col, 2);
+        assert_eq!(selected(&app), 4);
+        for _ in 0..9 {
+            app.on_key(code(KeyCode::Right));
+        }
+        assert_eq!(app.col, 4);
+        app.on_key(key('h'));
+        assert_eq!(app.col, 3);
+        for _ in 0..9 {
+            app.on_key(code(KeyCode::Left));
+        }
+        assert_eq!(app.col, 0);
+        for _ in 0..3 {
+            app.on_key(key('j'));
+        }
+        assert_eq!(app.rows[0], 2);
+        app.on_key(key('k'));
+        assert_eq!(app.rows[0], 1);
+        app.on_key(key('g'));
+        assert_eq!(app.rows[0], 0);
+        app.on_key(key('G'));
+        assert_eq!(app.rows[0], 2);
+        app.on_key(code(KeyCode::Up));
+        assert_eq!(app.rows[0], 1);
+        app.on_key(code(KeyCode::Down));
+        assert_eq!(app.rows[0], 2);
+        app.on_key(code(KeyCode::Up));
+        app.on_key(code(KeyCode::Up));
+        app.on_key(code(KeyCode::Up));
+        assert_eq!(app.rows[0], 0);
+    }
+
+    #[test]
+    fn rows_are_per_column() {
+        let mut app = loaded();
+        app.on_key(key('j'));
+        app.on_key(key('j'));
+        app.on_key(key('l'));
+        app.on_key(key('h'));
+        assert_eq!(app.rows[0], 2);
+        assert_eq!(selected(&app), 3);
+    }
+
+    #[test]
+    fn enter_and_o_open() {
+        let mut app = loaded();
+        let url = app.selected().unwrap().pr.url.clone();
+        assert_eq!(app.on_key(code(KeyCode::Enter)), Action::Open(url.clone()));
+        assert_eq!(app.on_key(key('o')), Action::Open(url));
+    }
+
+    #[test]
+    fn y_copies() {
+        let mut app = loaded();
+        let url = app.selected().unwrap().pr.url.clone();
+        assert_eq!(app.on_key(key('y')), Action::Copy(url));
+        assert_eq!(app.message.as_deref(), Some("copied"));
+        app.on_key(key('j'));
+        assert_eq!(app.message, None);
+    }
+
+    #[test]
+    fn ready_requires_confirmation() {
+        let mut app = loaded();
+        assert_eq!(app.on_key(key('r')), Action::None);
+        assert_eq!(app.mode, Mode::ConfirmReady);
+        assert_eq!(app.on_key(key('n')), Action::None);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(!app.loading);
+        app.on_key(key('r'));
+        assert!(matches!(app.on_key(key('y')), Action::MakeReady(p) if p.number == 1));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.loading);
+    }
+
+    #[test]
+    fn refresh_and_quit() {
+        let mut app = loaded();
+        assert_eq!(app.on_key(key('R')), Action::Refresh);
+        assert!(app.loading);
+        assert_eq!(app.on_key(key('q')), Action::Quit);
+        assert_eq!(app.on_key(ctrl_c()), Action::Quit);
+        app.on_key(key('?'));
+        assert_eq!(app.on_key(ctrl_c()), Action::Quit);
+        let mut app = loaded();
+        app.on_key(key('r'));
+        assert_eq!(app.on_key(ctrl_c()), Action::Quit);
+    }
+
+    #[test]
+    fn help_toggles() {
+        let mut app = loaded();
+        assert_eq!(app.on_key(key('?')), Action::None);
+        assert_eq!(app.mode, Mode::Help);
+        assert_eq!(app.on_key(key('q')), Action::None);
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn keys_on_empty_board() {
+        let mut app = App::new(&cfg());
+        for c in "hjklgGoyrR?".chars() {
+            let _ = app.on_key(key(c));
+            if app.mode != Mode::Normal {
+                app.on_key(key('x'));
+            }
+        }
+        assert_eq!(app.on_key(code(KeyCode::Enter)), Action::None);
+        assert_eq!(app.on_key(key('y')), Action::None);
+        assert_eq!(app.on_key(key('r')), Action::None);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.selected().is_none());
+    }
+
+    #[test]
+    fn selection_follows_pr_across_reload() {
+        let mut app = loaded();
+        app.on_key(key('j'));
+        assert_eq!(selected(&app), 2);
+        app.on_loaded(
+            Ok(vec![
+                card(1, "One", Column::SelfReview, vec![]),
+                card(2, "Two", Column::Lfr, vec![]),
+            ]),
+            now(),
+        );
+        assert_eq!(app.columns[app.col], Column::Lfr);
+        assert_eq!(selected(&app), 2);
+    }
+
+    #[test]
+    fn selection_clamps_when_pr_gone() {
+        let mut app = loaded();
+        app.on_key(key('G'));
+        app.on_loaded(Ok(vec![card(1, "One", Column::SelfReview, vec![])]), now());
+        assert_eq!(app.col, 0);
+        assert_eq!(app.rows[0], 0);
+        assert_eq!(selected(&app), 1);
+    }
+
+    #[test]
+    fn failed_refresh_keeps_cards() {
+        let mut app = loaded();
+        app.on_key(key('R'));
+        app.on_loaded(Err("network error: down".into()), now());
+        assert_eq!(app.cards.iter().map(Vec::len).sum::<usize>(), 4);
+        assert_eq!(app.error.as_deref(), Some("network error: down"));
+        assert!(!app.loading);
+        app.on_loaded(Ok(vec![card(9, "Nine", Column::Lfr, vec![])]), now());
+        assert!(app.error.is_none());
+        assert_eq!(app.last_refresh, Some(now()));
+    }
+
+    #[test]
+    fn action_results() {
+        let mut app = loaded();
+        app.on_action_done(Ok("requested review-bot".into()));
+        assert_eq!(app.message.as_deref(), Some("requested review-bot"));
+        app.loading = true;
+        app.on_action_done(Err("GitHub API error: nope".into()));
+        assert_eq!(app.error.as_deref(), Some("GitHub API error: nope"));
+        assert!(!app.loading);
+    }
+}
