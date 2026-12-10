@@ -3,7 +3,7 @@
 use crate::classify::{Classification, Column, classify};
 use crate::config::Config;
 use crate::model::PullRequest;
-use serde_json::json;
+use serde::Serialize;
 
 /// A pull request together with its column and reasons.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +46,17 @@ pub fn reason_strings(card: &Card) -> Vec<String> {
     r
 }
 
+/// Drops characters a terminal would act on rather than print: control
+/// characters (escape sequences start with one) and bidi overrides, which can
+/// make text read differently from what it is. Titles and comment text are
+/// written by other people, so they pass through this before reaching stdout.
+fn printable(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .collect()
+}
+
+/// Plain-text board for `prstat list`: one block per column.
 pub fn render_text(cards: &[Card], cfg: &Config) -> String {
     let bot_name = cfg.bot.as_ref().map(|b| b.name.as_str());
     let mut blocks = Vec::new();
@@ -61,8 +72,8 @@ pub fn render_text(cards: &[Card], cfg: &Config) -> String {
                 "\n  {}#{}{q}  {}  [{}]",
                 c.pr.repo,
                 c.pr.number,
-                c.pr.title,
-                reason_strings(c).join(", ")
+                printable(&c.pr.title),
+                printable(&reason_strings(c).join(", "))
             ));
         }
         blocks.push(block);
@@ -70,24 +81,36 @@ pub fn render_text(cards: &[Card], cfg: &Config) -> String {
     blocks.join("\n\n") + "\n"
 }
 
+/// One row of `prstat list --json`.
+#[derive(Serialize)]
+struct JsonRow<'a> {
+    repo: &'a str,
+    number: u64,
+    title: &'a str,
+    url: &'a str,
+    column: &'static str,
+    reasons: Vec<String>,
+    open_questions: usize,
+    stale_review: bool,
+}
+
+/// JSON array of every card, in column order and newest first within a column.
 pub fn render_json(cards: &[Card]) -> String {
-    let rows: Vec<_> = Column::ALL
+    let rows: Vec<JsonRow> = Column::ALL
         .into_iter()
         .flat_map(|col| in_column(cards, col))
-        .map(|c| {
-            json!({
-                "repo": c.pr.repo,
-                "number": c.pr.number,
-                "title": c.pr.title,
-                "url": c.pr.url,
-                "column": c.class.column.key(),
-                "reasons": reason_strings(c),
-                "open_questions": c.class.open_questions,
-                "stale_review": c.class.stale_review,
-            })
+        .map(|c| JsonRow {
+            repo: &c.pr.repo,
+            number: c.pr.number,
+            title: &c.pr.title,
+            url: &c.pr.url,
+            column: c.class.column.key(),
+            reasons: reason_strings(c),
+            open_questions: c.class.open_questions,
+            stale_review: c.class.stale_review,
         })
         .collect();
-    serde_json::to_string_pretty(&rows).expect("JSON values always serialize")
+    serde_json::to_string_pretty(&rows).expect("rows always serialize")
 }
 
 #[cfg(test)]
@@ -132,6 +155,15 @@ mod tests {
         );
         b.class.open_questions = 1;
         vec![a, b]
+    }
+
+    #[test]
+    fn text_strips_terminal_controls_from_titles() {
+        let mut c = card(1, "x", Column::Lfr, vec![]);
+        c.pr.title = "evil\x1b]52;c;aGk=\x07 \u{202e}title\r".into();
+        let out = render_text(&[c], &cfg());
+        assert!(out.contains("evil]52;c;aGk= title"), "{out:?}");
+        assert!(!out.contains(['\x1b', '\x07', '\u{202e}', '\r']));
     }
 
     #[test]
