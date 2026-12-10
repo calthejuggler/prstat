@@ -128,6 +128,26 @@ fn parse_repo(s: &str) -> Result<RepoSpec, String> {
     }
 }
 
+/// The token goes to this URL, so it must be https with a plain host: no
+/// `user@` part, which could make the URL look like one host and reach another.
+fn check_api_url(url: &str) -> Result<(), String> {
+    let uri: ureq::http::Uri = url
+        .parse()
+        .map_err(|_| format!("`api_url` is not a valid URL: {url:?}"))?;
+    let authority = uri.authority().map(|a| a.as_str()).unwrap_or_default();
+    if uri.scheme_str() != Some("https") || uri.host().is_none_or(str::is_empty) {
+        return Err(format!(
+            "`api_url` must be an https:// URL, so the token isn't sent in the clear (got {url:?})"
+        ));
+    }
+    if authority.contains('@') {
+        return Err(format!(
+            "`api_url` must not contain a user@ part (got {url:?})"
+        ));
+    }
+    Ok(())
+}
+
 impl Config {
     /// Parses and checks a config file's contents. The error is a sentence
     /// for the user.
@@ -153,12 +173,8 @@ impl Config {
                     .into(),
             );
         }
-        if let Some(url) = &raw.api_url
-            && !url.starts_with("https://")
-        {
-            return Err(format!(
-                "`api_url` must start with https://, so the token isn't sent in the clear (got {url:?})"
-            ));
+        if let Some(url) = &raw.api_url {
+            check_api_url(url)?;
         }
         let bot = raw.bot.map(|b| BotConfig {
             name: b.name.unwrap_or_else(|| b.login.clone()),
@@ -267,6 +283,18 @@ ignore = ["coderabbitai"]
         };
         assert_eq!(e.to_string(), "could not read /x/config.toml");
         assert_eq!(std::error::Error::source(&e).unwrap().to_string(), "boom");
+    }
+
+    #[test]
+    fn api_url_rejects_userinfo_and_garbage() {
+        for url in [
+            "https://api.github.com:443@evil.example/graphql",
+            "https://user@ghe.example.com/api/graphql",
+            "https://",
+        ] {
+            let toml = format!("api_url = {url:?}");
+            assert!(Config::from_toml(&toml).is_err(), "{url} accepted");
+        }
     }
 
     #[test]

@@ -66,10 +66,19 @@ impl RateHeaders {
 }
 
 /// A token and where it came from, for error messages.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Token {
     pub value: String,
     pub source: String,
+}
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Token")
+            .field("value", &"<hidden>")
+            .field("source", &self.source)
+            .finish()
+    }
 }
 
 /// The first non-empty token from the given environment variables, in order,
@@ -101,11 +110,15 @@ pub fn token_from(
         })
 }
 
-/// The host to get a token for, or `None` for github.com.
+/// The host to get a token for, or `None` for github.com. Parsed the same way
+/// the HTTP client parses it, so userinfo can't disguise the real host.
 pub fn token_host(api_url: &str) -> Option<String> {
-    let rest = api_url.split_once("://").map_or(api_url, |(_, r)| r);
-    let host = rest.split(['/', ':']).next().unwrap_or_default();
-    (host != "api.github.com" && host != "github.com").then(|| host.to_string())
+    let host = api_url
+        .parse::<ureq::http::Uri>()
+        .ok()
+        .and_then(|u| u.host().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
+    (host != "api.github.com" && host != "github.com").then_some(host)
 }
 
 /// Where to look for a token for `host`: environment variables, then the
@@ -114,7 +127,12 @@ pub fn token_sources(host: Option<&str>) -> (Vec<&'static str>, Vec<String>) {
     match host {
         None => (
             vec!["GH_TOKEN", "GITHUB_TOKEN"],
-            vec!["auth".into(), "token".into()],
+            vec![
+                "auth".into(),
+                "token".into(),
+                "--hostname".into(),
+                "github.com".into(),
+            ],
         ),
         Some(h) => (
             vec!["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"],
@@ -374,6 +392,27 @@ mod tests {
     }
 
     #[test]
+    fn token_debug_hides_the_secret() {
+        let t = Token {
+            value: "ghp_secret".into(),
+            source: "GH_TOKEN".into(),
+        };
+        let shown = format!("{t:?}");
+        assert!(!shown.contains("ghp_secret"), "{shown}");
+        assert!(shown.contains("GH_TOKEN"));
+    }
+
+    #[test]
+    fn host_is_read_like_the_http_client_reads_it() {
+        // Text before '@' is userinfo; the connection goes to the host after it.
+        assert_eq!(
+            token_host("https://api.github.com:443@evil.example/graphql").as_deref(),
+            Some("evil.example")
+        );
+        assert_eq!(token_host("https://API.GitHub.com/graphql"), None);
+    }
+
+    #[test]
     fn enterprise_hosts_never_get_a_github_com_token() {
         assert_eq!(token_host("https://api.github.com/graphql"), None);
         assert_eq!(
@@ -385,7 +424,8 @@ mod tests {
         assert_eq!(args, ["auth", "token", "--hostname", "ghe.example.com"]);
         let (vars, args) = token_sources(None);
         assert_eq!(vars, ["GH_TOKEN", "GITHUB_TOKEN"]);
-        assert_eq!(args, ["auth", "token"]);
+        // Explicit, so GH_HOST can't make gh hand over another host's token.
+        assert_eq!(args, ["auth", "token", "--hostname", "github.com"]);
     }
 
     #[test]
