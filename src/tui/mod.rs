@@ -417,7 +417,9 @@ fn event_loop(
             remember(app, state_file, &mut written);
         }
         if dirty || last_draw.elapsed() >= IDLE_REDRAW {
-            terminal.draw(|f| view::render(app, f, Utc::now()))?;
+            terminal.draw(|f| {
+                view::render(app, f, Utc::now());
+            })?;
             dirty = false;
             last_draw = Instant::now();
         }

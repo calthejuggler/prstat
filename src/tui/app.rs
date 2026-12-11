@@ -1,7 +1,7 @@
 //! Board state and key handling. Pure: no terminal, no network.
 
 use crate::classify::Column;
-use crate::config::Config;
+use crate::config::{Config, TitleScroll};
 use crate::hooks::{Marker, Markers};
 use crate::list::{Card, visible_columns};
 use crate::model::PullRequest;
@@ -9,6 +9,7 @@ use crate::state::Cursor;
 use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
@@ -60,6 +61,10 @@ pub struct App {
     pub starting: BTreeSet<String>,
     /// Card markers from the status hook.
     pub markers: Markers,
+    /// How the selected card shows a title too long to fit.
+    pub title_scroll: TitleScroll,
+    /// How long the selected card has been selected, for scrolling its title.
+    pub scroll_elapsed: Duration,
     /// Where the cursor was last time, until cards arrive to put it back on.
     restore: Option<Cursor>,
 }
@@ -85,6 +90,8 @@ impl App {
             paused_until: None,
             starting: BTreeSet::new(),
             markers: Markers::default(),
+            title_scroll: cfg.title_scroll,
+            scroll_elapsed: Duration::ZERO,
             restore: None,
         }
     }
