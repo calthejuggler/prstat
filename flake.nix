@@ -41,7 +41,6 @@
         pkgs:
         let
           inherit (pkgs) lib;
-          # The Home Manager module, evaluated with just the options it sets.
           evalHm =
             prstat:
             lib.evalModules {
@@ -95,8 +94,6 @@
               grep -F 'ignore = ["y"]' ${rendered}
               touch $out
             '';
-          # tmux.enable fills in both hooks, a popup key binds the board, and
-          # a hook set by hand wins.
           hm-tmux =
             assert lib.hasInfix "display-popup -E" hmTmux.config.programs.tmux.extraConfig;
             assert hmOwnHook.config.programs.tmux.extraConfig == "";
