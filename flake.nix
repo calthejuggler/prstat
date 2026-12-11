@@ -20,7 +20,15 @@
         prstat = pkgs.rustPlatform.buildRustPackage {
           pname = "prstat";
           inherit (cargoToml.package) version;
-          src = ./.;
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./Cargo.toml
+              ./Cargo.lock
+              ./src
+              ./tests
+            ];
+          };
           cargoLock.lockFile = ./Cargo.lock;
           # nixpkgs builds aws-lc-sys against its shared aws-lc rather than the bundled copy.
           nativeBuildInputs = [ pkgs.pkg-config ];
