@@ -1,5 +1,6 @@
 //! Running other programs, behind a trait so tests can fake them.
 
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -51,13 +52,12 @@ impl Run for System {
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // The board owns the terminal: git and ssh must fail rather than
-            // prompt on it for credentials or host keys.
-            .env("GIT_TERMINAL_PROMPT", "0");
-        if std::env::var_os("GIT_SSH_COMMAND").is_none() {
-            cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+            .stderr(Stdio::piped());
+        let changes = env_changes(program, std::env::vars_os());
+        for k in &changes.remove {
+            cmd.env_remove(k);
         }
+        cmd.envs(changes.set);
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -102,6 +102,52 @@ impl Run for System {
                 .map_or_else(|| format!("{program} failed ({status})"), str::to_string))
         }
     }
+}
+
+/// Values that make git and ssh fail rather than prompt.
+const NO_PROMPT: [(&str, &str); 2] = [
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"),
+];
+
+/// How a command's environment differs from ours.
+#[derive(Debug, PartialEq)]
+struct EnvChanges {
+    set: Vec<(&'static str, &'static str)>,
+    remove: Vec<OsString>,
+}
+
+/// `PRSTAT_*` is for the hook prstat runs, never for what that runs in turn.
+/// git gets `NO_PROMPT`: the board owns the terminal, so git and ssh must
+/// fail rather than prompt on it. tmux gets none of it, as a server it
+/// starts would hand it to every shell inside.
+fn env_changes(
+    program: &str,
+    inherited: impl IntoIterator<Item = (OsString, OsString)>,
+) -> EnvChanges {
+    let inherited: Vec<_> = inherited.into_iter().collect();
+    let has = |k: &str| inherited.iter().find(|(key, _)| key == k).map(|(_, v)| v);
+    let mut remove = Vec::new();
+    let mut set = Vec::new();
+    if program == "tmux" {
+        for (k, v) in NO_PROMPT {
+            if has(k).is_some_and(|got| got == v) {
+                remove.push(k.into());
+            }
+        }
+    } else {
+        set.push(NO_PROMPT[0]);
+        if has(NO_PROMPT[1].0).is_none() {
+            set.push(NO_PROMPT[1]);
+        }
+    }
+    remove.extend(
+        inherited
+            .iter()
+            .filter(|(k, _)| k.to_string_lossy().starts_with("PRSTAT_"))
+            .map(|(k, _)| k.clone()),
+    );
+    EnvChanges { set, remove }
 }
 
 /// How long to keep reading output after the program itself has exited.
@@ -224,6 +270,56 @@ impl Run for Fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn vars(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).into(), (*v).into()))
+            .collect()
+    }
+
+    #[test]
+    fn prstat_vars_never_pass_on() {
+        let c = env_changes("git", vars(&[("PRSTAT_REPO", "o/r"), ("HOME", "/h")]));
+        assert_eq!(c.remove, vec![OsString::from("PRSTAT_REPO")]);
+    }
+
+    #[test]
+    fn git_gets_no_prompt_settings() {
+        let c = env_changes("git", vars(&[]));
+        assert_eq!(
+            c.set,
+            vec![
+                ("GIT_TERMINAL_PROMPT", "0"),
+                ("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+            ]
+        );
+        let c = env_changes("git", vars(&[("GIT_SSH_COMMAND", "mine")]));
+        assert_eq!(c.set, vec![("GIT_TERMINAL_PROMPT", "0")]);
+    }
+
+    #[test]
+    fn tmux_gets_none_of_ours() {
+        let c = env_changes(
+            "tmux",
+            vars(&[
+                ("GIT_TERMINAL_PROMPT", "0"),
+                ("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"),
+                ("PRSTAT_BRANCH", "b"),
+            ]),
+        );
+        assert!(c.set.is_empty());
+        assert_eq!(
+            c.remove,
+            vec![
+                OsString::from("GIT_TERMINAL_PROMPT"),
+                OsString::from("GIT_SSH_COMMAND"),
+                OsString::from("PRSTAT_BRANCH"),
+            ]
+        );
+        let c = env_changes("tmux", vars(&[("GIT_SSH_COMMAND", "mine")]));
+        assert!(c.remove.is_empty());
+    }
 
     #[test]
     fn system_passes_env() {
