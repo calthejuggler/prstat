@@ -31,6 +31,20 @@ impl SessionIndex {
     pub fn session_names(&self) -> &BTreeSet<String> {
         &self.sessions
     }
+
+    #[cfg(test)]
+    pub fn insert(&mut self, repo: &str, branch: &str, presence: Presence) {
+        if let Presence::Live { session, .. } = &presence {
+            self.sessions.insert(session.clone());
+        }
+        self.entries
+            .insert((repo.to_lowercase(), branch.to_string()), presence);
+    }
+
+    #[cfg(test)]
+    pub fn add_session(&mut self, name: &str) {
+        self.sessions.insert(name.to_string());
+    }
 }
 
 pub const PANE_FORMAT: &str = "#{pane_id}\t#{session_name}\t#{pane_active}\t#{pane_current_path}";
