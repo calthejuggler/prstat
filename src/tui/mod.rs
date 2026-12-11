@@ -145,48 +145,57 @@ struct SessionCtx<'a> {
     every: Duration,
 }
 
-/// Keeps the board's markers current with the status hook and runs the
-/// attach hook. Separate from the GitHub worker so a slow fetch never
-/// delays it.
+/// Runs the status hook (on its own thread, every `ctx.every` and right
+/// after each attach) and the attach hook (on this one), so neither waits
+/// for the other. Separate from the GitHub worker so a slow fetch never
+/// delays them. Returns when `rx` closes.
 fn session_worker(ctx: &SessionCtx, rx: &Receiver<SessionRequest>, tx: &Sender<Event>) {
-    let mut status_failing = false;
-    let mut look = || -> bool {
-        let Some(cmd) = &ctx.hooks.status else {
-            return true;
-        };
+    let (kick, kicked) = mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        if let Some(cmd) = &ctx.hooks.status {
+            let tx = tx.clone();
+            s.spawn(move || status_loop(ctx, cmd, &kicked, &tx));
+        }
+        while let Ok(SessionRequest::Hook(pr)) = rx.recv() {
+            let result = match &ctx.hooks.attach {
+                Some(cmd) => run_attach(ctx.run, cmd, &attach_env(&pr, ctx.local)),
+                None => Err("no attach hook configured".into()),
+            };
+            if tx
+                .send(Event::Started {
+                    pr_id: pr.id.clone(),
+                    result,
+                })
+                .is_err()
+            {
+                break;
+            }
+            let _ = kick.send(());
+        }
+        // Dropping `kick` ends the status loop.
+        drop(kick);
+    });
+}
+
+/// Runs the status hook now, then whenever kicked or `ctx.every` passes,
+/// until `kicked` closes or the board goes away.
+fn status_loop(ctx: &SessionCtx, cmd: &str, kicked: &Receiver<()>, tx: &Sender<Event>) {
+    let mut failing = false;
+    loop {
         let ev = match run_status(ctx.status_run, cmd, &[repos_env(ctx.local)]) {
             Ok(m) => {
-                status_failing = false;
+                failing = false;
                 Some(Event::Markers(m))
             }
-            Err(e) => {
-                (!std::mem::replace(&mut status_failing, true)).then_some(Event::StatusFailed(e))
-            }
+            Err(e) => (!std::mem::replace(&mut failing, true)).then_some(Event::StatusFailed(e)),
         };
-        ev.is_none_or(|ev| tx.send(ev).is_ok())
-    };
-    if !look() {
-        return;
-    }
-    loop {
-        let done = match rx.recv_timeout(ctx.every) {
-            Ok(SessionRequest::Hook(pr)) => {
-                let result = match &ctx.hooks.attach {
-                    Some(cmd) => run_attach(ctx.run, cmd, &attach_env(&pr, ctx.local)),
-                    None => Err("no attach hook configured".into()),
-                };
-                Some((pr.id.clone(), result))
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
-        };
-        if !look() {
+        if ev.is_some_and(|ev| tx.send(ev).is_err()) {
             return;
         }
-        if let Some((pr_id, result)) = done
-            && tx.send(Event::Started { pr_id, result }).is_err()
-        {
-            return;
+        match kicked.recv_timeout(ctx.every) {
+            Ok(()) => while kicked.try_recv().is_ok() {},
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
     }
 }
@@ -473,6 +482,16 @@ mod tests {
         requests: Vec<SessionRequest>,
         wait: Duration,
     ) -> Vec<Event> {
+        run_sessions_every(fake, hooks, requests, wait, Duration::from_millis(5))
+    }
+
+    fn run_sessions_every(
+        fake: &crate::run::Fake,
+        hooks: HooksConfig,
+        requests: Vec<SessionRequest>,
+        wait: Duration,
+        every: Duration,
+    ) -> Vec<Event> {
         let (req_tx, req_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let local = LocalConfig::default();
@@ -483,7 +502,7 @@ mod tests {
                     status_run: fake,
                     local: &local,
                     hooks: &hooks,
-                    every: Duration::from_millis(5),
+                    every,
                 };
                 session_worker(&ctx, &req_rx, &ev_tx);
             });
@@ -565,6 +584,69 @@ mod tests {
             env.contains(&("PRSTAT_REPO".into(), "o/r".into())),
             "{env:?}"
         );
+    }
+
+    #[test]
+    fn attach_does_not_wait_for_a_slow_status_hook() {
+        let f = crate::run::Fake::default()
+            .ok(&sh("st"), "")
+            .slow(&sh("st"), Duration::from_millis(400))
+            .ok(&sh("at"), "done\n");
+        let (req_tx, req_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let local = LocalConfig::default();
+        let hooks = hooks(Some("at"), Some("st"));
+        let (f, local, hooks) = (&f, &local, &hooks);
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let ctx = SessionCtx {
+                    run: f,
+                    status_run: f,
+                    local,
+                    hooks,
+                    every: Duration::from_secs(60),
+                };
+                session_worker(&ctx, &req_rx, &ev_tx);
+            });
+            // Let the first status run start.
+            std::thread::sleep(Duration::from_millis(50));
+            let t = Instant::now();
+            req_tx.send(SessionRequest::Hook(Box::new(pr()))).unwrap();
+            loop {
+                match ev_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                    Event::Started { result, .. } => {
+                        assert_eq!(result.as_deref(), Ok("done"));
+                        break;
+                    }
+                    _ => continue,
+                }
+            }
+            assert!(
+                t.elapsed() < Duration::from_millis(200),
+                "{:?}",
+                t.elapsed()
+            );
+            drop(req_tx);
+        });
+    }
+
+    #[test]
+    fn status_runs_again_right_after_an_attach() {
+        let f = crate::run::Fake::default()
+            .ok(&sh("st"), "")
+            .ok(&sh("at"), "done\n");
+        let evs = run_sessions_every(
+            &f,
+            hooks(Some("at"), Some("st")),
+            vec![SessionRequest::Hook(Box::new(pr()))],
+            Duration::from_millis(100),
+            Duration::from_secs(60),
+        );
+        let markers = evs
+            .iter()
+            .filter(|e| matches!(e, Event::Markers(_)))
+            .count();
+        assert_eq!(markers, 2, "{evs:?}");
     }
 
     #[test]

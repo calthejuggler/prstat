@@ -163,6 +163,7 @@ pub struct Fake {
     pub results: std::collections::HashMap<String, Result<String, String>>,
     pub calls: std::sync::Mutex<Vec<String>>,
     pub envs: std::sync::Mutex<Vec<Vec<(String, String)>>>,
+    pub delays: std::collections::HashMap<String, Duration>,
 }
 
 #[cfg(test)]
@@ -178,6 +179,12 @@ impl Fake {
 
     pub fn err(mut self, key: &str, msg: &str) -> Fake {
         self.results.insert(key.into(), Err(msg.into()));
+        self
+    }
+
+    /// Makes `key` take `d` before answering.
+    pub fn slow(mut self, key: &str, d: Duration) -> Fake {
+        self.delays.insert(key.into(), d);
         self
     }
 
@@ -204,6 +211,9 @@ impl Run for Fake {
         let key = Fake::key(program, args, cwd.as_deref());
         self.calls.lock().unwrap().push(key.clone());
         self.envs.lock().unwrap().push(env.to_vec());
+        if let Some(d) = self.delays.get(&key) {
+            std::thread::sleep(*d);
+        }
         self.results
             .get(&key)
             .cloned()
