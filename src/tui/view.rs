@@ -1,8 +1,8 @@
 //! Drawing the board.
 
+use crate::hooks::Marker;
 use crate::list::Card;
 use crate::model::PullRequest;
-use crate::tmux::scan::Presence;
 use crate::tui::app::{App, Mode};
 use crate::tui::theme::{
     self, BASE_BG, ERROR_FG, HINT_FG, INVERSE_FG, MUTED_FG, QUESTION_BG, SELECTED_BG, STALE_FG,
@@ -153,14 +153,14 @@ fn render_column(app: &App, ci: usize, rect: Rect, frame: &mut Frame, now: DateT
             width: body.width,
             height: CARD_HEIGHT,
         };
-        let presence = app.presence(&card.pr);
-        render_card(card, presence, active && i == row, r, frame, now);
+        let marker = app.marker(&card.pr);
+        render_card(card, marker, active && i == row, r, frame, now);
     }
 }
 
 fn render_card(
     card: &Card,
-    presence: Option<&Presence>,
+    marker: Option<Marker>,
     selected: bool,
     r: Rect,
     frame: &mut Frame,
@@ -180,12 +180,12 @@ fn render_card(
     let name = card.pr.repo.rsplit('/').next().unwrap_or(&card.pr.repo);
     let left = format!("{name} #{}", card.pr.number);
     let mut badges: Vec<Span> = Vec::new();
-    match presence {
-        Some(Presence::Live { .. }) => badges.push(Span::styled(
+    match marker {
+        Some(Marker::Active) => badges.push(Span::styled(
             "●",
             Style::new().fg(color).add_modifier(Modifier::BOLD),
         )),
-        Some(Presence::Worktree { .. }) => {
+        Some(Marker::Idle) => {
             badges.push(Span::styled("○", Style::new().fg(MUTED_FG)));
         }
         None => {}
@@ -364,7 +364,6 @@ mod tests {
     use crate::classify::{Column, Reason};
     use crate::list::testutil::card;
     use crate::model::testutil::cfg;
-    use crate::tmux::scan::SessionIndex;
     use crate::tui::app::{App, Mode};
     use crate::tui::theme;
     use chrono::{Local, TimeDelta, TimeZone};
@@ -498,11 +497,11 @@ mod tests {
         assert!(s.contains("auto-refresh paused until 14:32"), "{s}");
     }
 
-    fn with_presence(presence: Presence) -> App {
+    fn with_marker(state: &str) -> App {
         let mut app = sample();
-        let mut idx = SessionIndex::default();
-        idx.insert("o/r", "feat/x", presence);
-        app.on_sessions(idx);
+        app.on_markers(crate::hooks::Markers::parse(&format!(
+            "o/r\tfeat/x\t{state}\n"
+        )));
         app
     }
 
@@ -512,10 +511,7 @@ mod tests {
 
     #[test]
     fn live_marker() {
-        let app = with_presence(Presence::Live {
-            target: "%1".into(),
-            session: "x".into(),
-        });
+        let app = with_marker("active");
         let s = draw(&app, 140, 20);
         assert!(line_with(&s, "r #1").contains('●'), "{s}");
         // Both cards share a screen row; only the second card's part counts.
@@ -528,9 +524,7 @@ mod tests {
 
     #[test]
     fn worktree_marker() {
-        let app = with_presence(Presence::Worktree {
-            path: "/r/wt/x".into(),
-        });
+        let app = with_marker("idle");
         let s = draw(&app, 140, 20);
         assert!(line_with(&s, "r #1").contains('○'), "{s}");
     }

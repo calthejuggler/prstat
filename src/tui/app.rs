@@ -2,6 +2,7 @@
 
 use crate::classify::Column;
 use crate::config::Config;
+use crate::hooks::{Marker, Markers};
 use crate::list::{Card, visible_columns};
 use crate::model::PullRequest;
 use crate::tmux::scan::SessionIndex;
@@ -62,6 +63,10 @@ pub struct App {
     /// Quit once `a` has switched tmux away: set when running in a popup,
     /// which would otherwise stay open over the session.
     pub exit_on_attach: bool,
+    /// Card markers: from the status hook, else from `sessions`.
+    pub markers: Markers,
+    /// Markers come from the status hook.
+    status_hook: bool,
 }
 
 impl App {
@@ -85,6 +90,8 @@ impl App {
             sessions: SessionIndex::default(),
             starting: BTreeSet::new(),
             exit_on_attach: false,
+            markers: Markers::default(),
+            status_hook: cfg.hooks.status.is_some(),
         }
     }
 
@@ -242,7 +249,19 @@ impl App {
     }
 
     pub fn on_sessions(&mut self, index: SessionIndex) {
+        if !self.status_hook {
+            self.markers = Markers::parse(&crate::tmux::status_lines(&index));
+        }
         self.sessions = index;
+    }
+
+    pub fn on_markers(&mut self, markers: Markers) {
+        self.markers = markers;
+    }
+
+    /// The card marker for `pr`.
+    pub fn marker(&self, pr: &PullRequest) -> Option<Marker> {
+        self.markers.for_pr(pr)
     }
 
     /// A session start for `pr_id` finished; `switched` says tmux moved to
@@ -445,6 +464,28 @@ mod tests {
         assert_eq!(app.presence(&p), Some(&live));
         p.is_cross_repository = true;
         assert_eq!(app.presence(&p), None);
+    }
+
+    #[test]
+    fn markers_follow_sessions_without_a_status_hook() {
+        use crate::hooks::Marker;
+        use crate::tmux::scan::Presence;
+        let worktree = Presence::Worktree { path: "/w".into() };
+        let mut idx = SessionIndex::default();
+        idx.insert("o/r", "feat/x", worktree);
+        let p = crate::model::testutil::pr();
+
+        let mut app = loaded();
+        app.on_sessions(idx.clone());
+        assert_eq!(app.marker(&p), Some(Marker::Idle));
+
+        let mut c = cfg();
+        c.hooks.status = Some("st".into());
+        let mut app = App::new(&c);
+        app.on_sessions(idx);
+        assert_eq!(app.marker(&p), None);
+        app.on_markers(crate::hooks::Markers::parse("o/r\tfeat/x\tactive\n"));
+        assert_eq!(app.marker(&p), Some(Marker::Active));
     }
 
     #[test]

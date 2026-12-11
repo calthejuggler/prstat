@@ -40,6 +40,16 @@ pub struct Config {
     pub bot: Option<BotConfig>,
     pub ignore_reviewers: Vec<String>,
     pub local: LocalConfig,
+    pub hooks: HooksConfig,
+}
+
+/// `[hooks]`: commands run with `sh -c` for a PR.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HooksConfig {
+    /// Run on `a`.
+    pub attach: Option<String>,
+    /// Run every few seconds; prints markers for the cards.
+    pub status: Option<String>,
 }
 
 /// `[local]`: where repos live and how to start a tmux session for a PR.
@@ -82,6 +92,7 @@ impl Default for Config {
             bot: None,
             ignore_reviewers: Vec::new(),
             local: LocalConfig::default(),
+            hooks: HooksConfig::default(),
         }
     }
 }
@@ -122,6 +133,29 @@ struct RawConfig {
     bot: Option<RawBot>,
     reviewers: Option<RawReviewers>,
     local: Option<RawLocal>,
+    hooks: Option<RawHooks>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHooks {
+    attach: Option<String>,
+    status: Option<String>,
+}
+
+fn parse_hooks(raw: Option<RawHooks>) -> Result<HooksConfig, String> {
+    let Some(raw) = raw else {
+        return Ok(HooksConfig::default());
+    };
+    for (key, value) in [("attach", &raw.attach), ("status", &raw.status)] {
+        if value.as_ref().is_some_and(|v| v.trim().is_empty()) {
+            return Err(format!("[hooks] `{key}` is empty"));
+        }
+    }
+    Ok(HooksConfig {
+        attach: raw.attach,
+        status: raw.status,
+    })
 }
 
 #[derive(Deserialize)]
@@ -304,6 +338,7 @@ impl Config {
             check_api_url(url)?;
         }
         let local = parse_local(raw.local, home)?;
+        let hooks = parse_hooks(raw.hooks)?;
         let bot = raw.bot.map(|b| BotConfig {
             name: b.name.unwrap_or_else(|| b.login.clone()),
             login: b.login,
@@ -318,6 +353,7 @@ impl Config {
             bot,
             ignore_reviewers: raw.reviewers.map(|r| r.ignore).unwrap_or_default(),
             local,
+            hooks,
         })
     }
 
@@ -584,6 +620,21 @@ ignore = ["coderabbitai"]
                 PathBuf::from("/home/u/.config/prstat/config.toml")
             ]
         );
+    }
+
+    #[test]
+    fn hooks_parse() {
+        let c = Config::from_toml("[hooks]\nattach = \"a\"\nstatus = \"s\"").unwrap();
+        assert_eq!(c.hooks.attach.as_deref(), Some("a"));
+        assert_eq!(c.hooks.status.as_deref(), Some("s"));
+        assert_eq!(Config::from_toml("").unwrap().hooks, HooksConfig::default());
+    }
+
+    #[test]
+    fn empty_hook_rejected() {
+        let e = Config::from_toml("[hooks]\nattach = \" \"").unwrap_err();
+        assert_eq!(e, "[hooks] `attach` is empty");
+        assert!(Config::from_toml("[hooks]\natach = \"x\"").is_err());
     }
 
     #[test]

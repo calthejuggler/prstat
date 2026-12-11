@@ -6,6 +6,7 @@ pub mod cache;
 pub mod classify;
 pub mod config;
 pub mod github;
+pub mod hooks;
 pub mod list;
 pub mod model;
 pub mod run;

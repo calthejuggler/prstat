@@ -6,12 +6,13 @@ pub mod view;
 
 use crate::cache;
 use crate::config::Config;
-use crate::config::LocalConfig;
+use crate::config::{HooksConfig, LocalConfig};
 use crate::github::{Client, Done, Fetcher, GithubError, Graphql, make_ready};
+use crate::hooks::{Markers, attach_env, repos_env, run_attach, run_status};
 use crate::list::{Card, cards};
 use crate::model::PullRequest;
 use crate::run::{Run, System};
-use crate::tmux::scan::{Presence, scan};
+use crate::tmux::scan::{Presence, SessionIndex, scan};
 use crate::tmux::start::{Started, start, switch};
 use crate::tmux::{Settings, Target};
 use app::{Action, App};
@@ -115,8 +116,12 @@ pub enum Event {
         pause_until: Option<DateTime<Utc>>,
     },
     ActionDone(Result<String, String>),
-    /// A fresh scan of tmux sessions and worktrees.
-    Sessions(crate::tmux::scan::SessionIndex),
+    /// A fresh scan of tmux sessions and worktrees (built-in).
+    Sessions(SessionIndex),
+    /// The status hook's latest markers.
+    Markers(Markers),
+    /// The status hook started failing.
+    StatusFailed(String),
     /// A session start finished: the status-line note, or why it failed.
     Started {
         pr_id: String,
@@ -165,56 +170,107 @@ fn target(pr: &PullRequest, local: &LocalConfig) -> Target {
 /// Work for the session thread.
 #[derive(Debug)]
 pub enum SessionRequest {
+    /// The built-in session start (no attach hook).
     Start(Box<PullRequest>),
+    /// Run the attach hook for this PR.
+    Hook(Box<PullRequest>),
 }
 
-/// How often the session thread looks at tmux and worktrees.
+/// How often the session thread looks for sessions.
 const SCAN_EVERY: Duration = Duration::from_secs(5);
 
-/// Keeps the board's view of tmux sessions current and starts sessions.
-/// Separate from the GitHub worker so a slow fetch never delays it.
-fn session_worker(
-    run: &dyn Run,
-    local: &LocalConfig,
+/// What the session thread works with.
+struct SessionCtx<'a> {
+    /// Runs the attach hook and the built-in tmux and git commands.
+    run: &'a dyn Run,
+    /// Runs the status hook, with a shorter timeout.
+    status_run: &'a dyn Run,
+    local: &'a LocalConfig,
+    hooks: &'a HooksConfig,
     in_tmux: bool,
-    rx: &Receiver<SessionRequest>,
-    tx: &Sender<Event>,
-) {
-    let mut index = scan(run, &local.repos);
-    if tx.send(Event::Sessions(index.clone())).is_err() {
+    every: Duration,
+}
+
+/// Keeps the board's markers current and runs `a`'s work: the hooks when
+/// configured, else the built-in tmux code. Separate from the GitHub worker
+/// so a slow fetch never delays it.
+fn session_worker(ctx: &SessionCtx, rx: &Receiver<SessionRequest>, tx: &Sender<Event>) {
+    let mut status_failing = false;
+    // The built-in index, for the built-in start.
+    let mut index = SessionIndex::default();
+    let mut look = |index: &mut SessionIndex| -> bool {
+        // The built-in `a` needs its own scan whenever there's no attach hook.
+        if ctx.hooks.attach.is_none() {
+            *index = scan(ctx.run, &ctx.local.repos);
+            if tx.send(Event::Sessions(index.clone())).is_err() {
+                return false;
+            }
+        }
+        let Some(cmd) = &ctx.hooks.status else {
+            return true;
+        };
+        let ev = match run_status(ctx.status_run, cmd, &[repos_env(ctx.local)]) {
+            Ok(m) => {
+                status_failing = false;
+                Some(Event::Markers(m))
+            }
+            Err(e) => {
+                (!std::mem::replace(&mut status_failing, true)).then_some(Event::StatusFailed(e))
+            }
+        };
+        ev.is_none_or(|ev| tx.send(ev).is_ok())
+    };
+    if !look(&mut index) {
         return;
     }
     loop {
-        let started = match rx.recv_timeout(SCAN_EVERY) {
-            Ok(SessionRequest::Start(pr)) => Some((
-                pr.id.clone(),
-                start(run, &settings(local), &index, &target(&pr, local)),
-            )),
+        let done = match rx.recv_timeout(ctx.every) {
+            Ok(SessionRequest::Start(pr)) => {
+                let result = start(
+                    ctx.run,
+                    &settings(ctx.local),
+                    &index,
+                    &target(&pr, ctx.local),
+                );
+                Some((pr.id.clone(), Err(result)))
+            }
+            Ok(SessionRequest::Hook(pr)) => {
+                let result = match &ctx.hooks.attach {
+                    Some(cmd) => run_attach(ctx.run, cmd, &attach_env(&pr, ctx.local)),
+                    None => Err("no attach hook configured".into()),
+                };
+                Some((pr.id.clone(), Ok(result)))
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
-        index = scan(run, &local.repos);
-        if tx.send(Event::Sessions(index.clone())).is_err() {
+        if !look(&mut index) {
             return;
         }
-        if let Some((pr_id, result)) = started {
-            let result = result.and_then(|s| {
-                if in_tmux {
-                    switch(run, &format!("={}", s.session))?;
-                }
-                Ok(started_message(&s, in_tmux))
-            });
-            let switched = in_tmux && result.is_ok();
-            if tx
-                .send(Event::Started {
-                    pr_id,
-                    result,
-                    switched,
-                })
-                .is_err()
-            {
-                return;
+        let Some((pr_id, done)) = done else { continue };
+        let (result, switched) = match done {
+            // The hook did any switching itself.
+            Ok(hook) => (hook, false),
+            Err(started) => {
+                let result = started.and_then(|s| {
+                    if ctx.in_tmux {
+                        switch(ctx.run, &format!("={}", s.session))?;
+                    }
+                    Ok(started_message(&s, ctx.in_tmux))
+                });
+                let switched = ctx.in_tmux && result.is_ok();
+                (result, switched)
             }
+        };
+        if tx
+            .send(Event::Started {
+                pr_id,
+                result,
+                switched,
+            })
+            .is_err()
+        {
+            return;
         }
     }
 }
@@ -346,12 +402,20 @@ pub fn run(cfg: Config, client: Client) -> std::io::Result<()> {
         std::env::var_os("TMUX_PANE").as_deref(),
     );
     let local = cfg.local.clone();
+    let hooks = cfg.hooks.clone();
     let session_ev_tx = ev_tx_for_sessions;
     std::thread::spawn(move || {
         session_worker(
-            &System::default(),
-            &local,
-            in_tmux,
+            &SessionCtx {
+                run: &System::default(),
+                status_run: &System {
+                    timeout: Duration::from_secs(10),
+                },
+                local: &local,
+                hooks: &hooks,
+                in_tmux,
+                every: SCAN_EVERY,
+            },
             &session_rx,
             &session_ev_tx,
         );
@@ -364,6 +428,7 @@ pub fn run(cfg: Config, client: Client) -> std::io::Result<()> {
     let sessions = Sessions {
         tx: session_tx,
         in_tmux,
+        hook: cfg.hooks.attach.is_some(),
     };
     let result = event_loop(
         &mut terminal,
@@ -382,11 +447,21 @@ pub fn run(cfg: Config, client: Client) -> std::io::Result<()> {
 struct Sessions {
     tx: Sender<SessionRequest>,
     in_tmux: bool,
+    /// `a` runs the attach hook.
+    hook: bool,
 }
 
 /// `a`: jump to the PR's live session, or ask the session thread to start one.
 /// Returns whether tmux was switched just now.
 fn attach(app: &mut App, pr: Box<PullRequest>, sessions: &Sessions) -> bool {
+    if sessions.hook {
+        app.message = Some(format!("attaching #{}…", pr.number));
+        app.starting.insert(pr.id.clone());
+        if sessions.tx.send(SessionRequest::Hook(pr)).is_err() {
+            app.action_error = Some("the session thread stopped; restart prstat".into());
+        }
+        return false;
+    }
     match app.presence(&pr) {
         Some(Presence::Live { target, .. }) if sessions.in_tmux => {
             match switch(&System::default(), target) {
@@ -473,6 +548,8 @@ fn event_loop(
                 }
                 Event::ActionDone(result) => app.on_action_done(result),
                 Event::Sessions(index) => app.on_sessions(index),
+                Event::Markers(m) => app.on_markers(m),
+                Event::StatusFailed(e) => app.action_error = Some(format!("status hook: {e}")),
                 Event::Started {
                     pr_id,
                     result,
@@ -511,6 +588,120 @@ mod tests {
     use std::sync::mpsc;
 
     const PAGE: &str = include_str!("../../tests/fixtures/search_page.json");
+
+    /// Runs the session thread on `fake` with `hooks`, sends `requests`,
+    /// and collects events for `wait`.
+    fn run_sessions(
+        fake: &crate::run::Fake,
+        hooks: HooksConfig,
+        requests: Vec<SessionRequest>,
+        wait: Duration,
+    ) -> Vec<Event> {
+        let (req_tx, req_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let local = LocalConfig::default();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let ctx = SessionCtx {
+                    run: fake,
+                    status_run: fake,
+                    local: &local,
+                    hooks: &hooks,
+                    in_tmux: false,
+                    every: Duration::from_millis(5),
+                };
+                session_worker(&ctx, &req_rx, &ev_tx);
+            });
+            for r in requests {
+                req_tx.send(r).unwrap();
+            }
+            std::thread::sleep(wait);
+            drop(req_tx);
+        });
+        ev_rx.try_iter().collect()
+    }
+
+    fn sh(cmd: &str) -> String {
+        crate::run::Fake::key("sh", &["-c", cmd], None)
+    }
+
+    fn hooks(attach: Option<&str>, status: Option<&str>) -> HooksConfig {
+        HooksConfig {
+            attach: attach.map(Into::into),
+            status: status.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn a_runs_the_attach_hook() {
+        let (tx, rx) = mpsc::channel();
+        let sessions = Sessions {
+            tx,
+            in_tmux: true,
+            hook: true,
+        };
+        let mut app = App::new(&cfg());
+        assert!(!attach(&mut app, Box::new(pr()), &sessions));
+        assert!(matches!(rx.try_recv(), Ok(SessionRequest::Hook(_))));
+        assert_eq!(app.message.as_deref(), Some("attaching #1…"));
+        assert!(app.starting.contains(&pr().id));
+    }
+
+    #[test]
+    fn status_hook_sends_markers() {
+        let f = crate::run::Fake::default().ok(&sh("st"), "o/r\tfeat/x\tactive\n");
+        let evs = run_sessions(&f, hooks(Some("at"), Some("st")), vec![], Duration::ZERO);
+        let Some(Event::Markers(m)) = evs.first() else {
+            panic!("{evs:?}");
+        };
+        assert_eq!(m.for_pr(&pr()), Some(crate::hooks::Marker::Active));
+        assert!(!f.calls().iter().any(|c| c.starts_with("tmux")));
+    }
+
+    #[test]
+    fn status_hook_failure_reported_once() {
+        let f = crate::run::Fake::default().err(&sh("st"), "boom");
+        let evs = run_sessions(
+            &f,
+            hooks(Some("at"), Some("st")),
+            vec![],
+            Duration::from_millis(80),
+        );
+        let failed: Vec<_> = evs
+            .iter()
+            .filter(|e| matches!(e, Event::StatusFailed(_)))
+            .collect();
+        assert_eq!(failed.len(), 1, "{evs:?}");
+        assert!(f.calls().len() > 2);
+    }
+
+    #[test]
+    fn attach_hook_runs_with_env() {
+        let f = crate::run::Fake::default().ok(&sh("at"), "started x\n");
+        let evs = run_sessions(
+            &f,
+            hooks(Some("at"), None),
+            vec![SessionRequest::Hook(Box::new(pr()))],
+            Duration::from_millis(30),
+        );
+        assert!(
+            evs.iter().any(|e| matches!(e,
+                Event::Started { result: Ok(m), switched: false, .. } if m == "started x")),
+            "{evs:?}"
+        );
+        let env = &f.envs()[0];
+        assert!(
+            env.contains(&("PRSTAT_REPO".into(), "o/r".into())),
+            "{env:?}"
+        );
+    }
+
+    #[test]
+    fn without_hooks_the_built_in_scan_runs() {
+        let f = crate::run::Fake::default();
+        let evs = run_sessions(&f, HooksConfig::default(), vec![], Duration::ZERO);
+        assert!(matches!(evs.first(), Some(Event::Sessions(_))), "{evs:?}");
+    }
 
     #[test]
     fn started_message_inside_and_outside_tmux() {
