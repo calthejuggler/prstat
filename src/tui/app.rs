@@ -59,6 +59,9 @@ pub struct App {
     pub sessions: SessionIndex,
     /// PR ids whose session is being started.
     pub starting: BTreeSet<String>,
+    /// Quit once `a` has switched tmux away: set when running in a popup,
+    /// which would otherwise stay open over the session.
+    pub exit_on_attach: bool,
 }
 
 impl App {
@@ -81,6 +84,7 @@ impl App {
             paused_until: None,
             sessions: SessionIndex::default(),
             starting: BTreeSet::new(),
+            exit_on_attach: false,
         }
     }
 
@@ -232,10 +236,18 @@ impl App {
         self.sessions = index;
     }
 
-    /// A session start for `pr_id` finished.
-    pub fn on_started(&mut self, pr_id: &str, result: Result<String, String>) {
+    /// A session start for `pr_id` finished; `switched` says tmux moved to
+    /// it. Returns whether the board should quit.
+    pub fn on_started(
+        &mut self,
+        pr_id: &str,
+        result: Result<String, String>,
+        switched: bool,
+    ) -> bool {
         self.starting.remove(pr_id);
+        let ok = result.is_ok();
         self.on_action_done(result);
+        ok && switched && self.exit_on_attach
     }
 
     pub fn on_action_done(&mut self, result: Result<String, String>) {
@@ -391,12 +403,22 @@ mod tests {
         let mut app = loaded();
         app.starting.insert("PR_1".into());
         app.starting.insert("PR_2".into());
-        app.on_started("PR_1", Ok("started x".into()));
+        app.on_started("PR_1", Ok("started x".into()), false);
         assert_eq!(app.message.as_deref(), Some("started x"));
         assert!(!app.starting.contains("PR_1"));
-        app.on_started("PR_2", Err("boom".into()));
+        app.on_started("PR_2", Err("boom".into()), false);
         assert_eq!(app.action_error.as_deref(), Some("boom"));
         assert!(app.starting.is_empty());
+    }
+
+    #[test]
+    fn exits_after_switch_only_when_configured() {
+        let mut app = loaded();
+        assert!(!app.on_started("PR_1", Ok("started x".into()), true));
+        app.exit_on_attach = true;
+        assert!(app.on_started("PR_1", Ok("started x".into()), true));
+        assert!(!app.on_started("PR_1", Ok("started x".into()), false));
+        assert!(!app.on_started("PR_1", Err("boom".into()), false));
     }
 
     #[test]

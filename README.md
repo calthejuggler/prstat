@@ -221,6 +221,10 @@ branch and `origin` remote to the PR.
   fast-forwarded first. If it has diverged, it's used as it is and the status
   line says so. Local commits are never discarded.
 
+In a tmux popup (`display-popup -E … prstat`), prstat quits after `a` has
+switched you, so the popup closes instead of covering the session. If the
+switch fails, it stays open and shows the error.
+
 Outside tmux, `a` still starts the session (detached) and the status line
 shows the `tmux attach` command. prstat doesn't start sessions for PRs from
 forks.

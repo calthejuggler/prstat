@@ -120,6 +120,8 @@ pub enum Event {
     Started {
         pr_id: String,
         result: Result<String, String>,
+        /// tmux was switched to the new session.
+        switched: bool,
     },
 }
 
@@ -177,7 +179,15 @@ fn session_worker(
                 }
                 Ok(started_message(&s, in_tmux))
             });
-            if tx.send(Event::Started { pr_id, result }).is_err() {
+            let switched = in_tmux && result.is_ok();
+            if tx
+                .send(Event::Started {
+                    pr_id,
+                    result,
+                    switched,
+                })
+                .is_err()
+            {
                 return;
             }
         }
@@ -306,6 +316,10 @@ pub fn run(cfg: Config, client: Client) -> std::io::Result<()> {
 
     let (session_tx, session_rx) = mpsc::channel();
     let in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
+    app.exit_on_attach = in_popup(
+        std::env::var_os("TMUX").as_deref(),
+        std::env::var_os("TMUX_PANE").as_deref(),
+    );
     let local = cfg.local.clone();
     let session_ev_tx = ev_tx_for_sessions;
     std::thread::spawn(move || {
@@ -339,6 +353,11 @@ pub fn run(cfg: Config, client: Client) -> std::io::Result<()> {
     result
 }
 
+/// Running in a tmux popup: tmux sets `TMUX` there but not `TMUX_PANE`.
+fn in_popup(tmux: Option<&std::ffi::OsStr>, pane: Option<&std::ffi::OsStr>) -> bool {
+    tmux.is_some_and(|v| !v.is_empty()) && pane.is_none_or(|v| v.is_empty())
+}
+
 /// The event loop's handle on the session thread.
 struct Sessions {
     tx: Sender<SessionRequest>,
@@ -346,11 +365,13 @@ struct Sessions {
 }
 
 /// `a`: jump to the PR's live session, or ask the session thread to start one.
-fn attach(app: &mut App, pr: Box<PullRequest>, sessions: &Sessions) {
+/// Returns whether tmux was switched just now.
+fn attach(app: &mut App, pr: Box<PullRequest>, sessions: &Sessions) -> bool {
     match app.sessions.for_pr(&pr) {
         Some(Presence::Live { target, .. }) if sessions.in_tmux => {
-            if let Err(e) = switch(&System::default(), target) {
-                app.action_error = Some(e);
+            match switch(&System::default(), target) {
+                Ok(()) => return true,
+                Err(e) => app.action_error = Some(e),
             }
         }
         Some(Presence::Live { session, .. }) => {
@@ -364,6 +385,7 @@ fn attach(app: &mut App, pr: Box<PullRequest>, sessions: &Sessions) {
             }
         }
     }
+    false
 }
 
 fn event_loop(
@@ -403,7 +425,11 @@ fn event_loop(
                     }
                     Action::Refresh => request = Some(Request::Refresh),
                     Action::MakeReady(pr) => request = Some(Request::MakeReady(pr)),
-                    Action::Attach(pr) => attach(app, pr, sessions),
+                    Action::Attach(pr) => {
+                        if attach(app, pr, sessions) && app.exit_on_attach {
+                            return Ok(());
+                        }
+                    }
                 },
                 TermEvent::FocusGained => sched.focus(true),
                 TermEvent::FocusLost => sched.focus(false),
@@ -427,7 +453,15 @@ fn event_loop(
                 }
                 Event::ActionDone(result) => app.on_action_done(result),
                 Event::Sessions(index) => app.on_sessions(index),
-                Event::Started { pr_id, result } => app.on_started(&pr_id, result),
+                Event::Started {
+                    pr_id,
+                    result,
+                    switched,
+                } => {
+                    if app.on_started(&pr_id, result, switched) {
+                        return Ok(());
+                    }
+                }
             }
         }
 
@@ -455,6 +489,17 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
+
+    #[test]
+    fn popup_is_tmux_without_a_pane() {
+        use std::ffi::OsStr;
+        let sock = Some(OsStr::new("/tmp/tmux-1000/default,1,0"));
+        assert!(in_popup(sock, None));
+        assert!(in_popup(sock, Some(OsStr::new(""))));
+        assert!(!in_popup(sock, Some(OsStr::new("%3"))));
+        assert!(!in_popup(None, None));
+        assert!(!in_popup(Some(OsStr::new("")), None));
+    }
 
     const PAGE: &str = include_str!("../../tests/fixtures/search_page.json");
 
