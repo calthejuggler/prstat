@@ -29,7 +29,6 @@ flake:
 
 ```nix
 inputs.prstat.url = "github:calthejuggler/prstat";
-inputs.prstat.inputs.nixpkgs.follows = "nixpkgs";
 ```
 
 and in your Home Manager configuration:
@@ -59,6 +58,13 @@ and in your Home Manager configuration:
 `settings` is written as-is to `~/.config/prstat/config.toml`, so every key in
 [Configuration](#configuration) works there. Leave `settings` empty and no file
 is written.
+
+CI pushes every commit on `main` to the `calthejuggler` Cachix cache. Run
+`cachix use calthejuggler` (or add `https://calthejuggler.cachix.org` and its key
+to `nix.settings`) to download prstat instead of building it. The download only
+works if prstat's own pinned nixpkgs is used, so don't set
+`inputs.prstat.inputs.nixpkgs.follows`. Setting it still works, but Nix then
+builds prstat locally.
 
 ### From source
 
@@ -310,7 +316,8 @@ nix flake check          # builds the package and evaluates the Home Manager mod
 `lefthook.yml`). Outside the dev shell, run `lefthook install` once. Before each
 commit, the pre-commit hook formats the staged Rust and Nix files and adds the
 fixes to the commit. Before each push, the pre-push hook runs clippy and the
-tests. CI runs rustfmt, clippy and the tests on Linux and macOS.
+tests. CI runs rustfmt, clippy and the tests on Linux and macOS. It also runs
+`nix flake check` and pushes the build to Cachix.
 
 `classify.rs` holds the column rules and does no I/O. Everything that talks to
 GitHub is in `github/`, and tests replay JSON from `tests/fixtures` through a
