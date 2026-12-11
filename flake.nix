@@ -41,8 +41,8 @@
         pkgs:
         let
           inherit (pkgs) lib;
-          evalHm =
-            prstat:
+          evalHmWith =
+            tmuxOn: prstat:
             lib.evalModules {
               specialArgs = { inherit pkgs; };
               modules = [
@@ -54,10 +54,32 @@
                     type = lib.types.lines;
                     default = "";
                   };
+                  options.programs.tmux.enable = lib.mkOption { type = lib.types.bool; };
+                  options.assertions = lib.mkOption {
+                    type = lib.types.listOf lib.types.attrs;
+                    default = [ ];
+                  };
+                  config.programs.tmux.enable = tmuxOn;
                   config.programs.prstat = prstat;
                 }
               ];
             };
+          evalHm = evalHmWith true;
+          failing = h: lib.filter (a: !a.assertion) h.config.assertions;
+          hmNoTmux = evalHmWith false {
+            enable = true;
+            tmux = {
+              enable = true;
+              popupKey = "P";
+            };
+          };
+          hmOddKey = evalHm {
+            enable = true;
+            tmux = {
+              enable = true;
+              popupKey = ";";
+            };
+          };
           hm = evalHm {
             enable = true;
             settings = {
@@ -97,6 +119,9 @@
           hm-tmux =
             assert lib.hasInfix "display-popup -E" hmTmux.config.programs.tmux.extraConfig;
             assert hmOwnHook.config.programs.tmux.extraConfig == "";
+            assert lib.hasInfix "bind ';' display-popup" hmOddKey.config.programs.tmux.extraConfig;
+            assert failing hmTmux == [ ];
+            assert lib.length (failing hmNoTmux) == 1;
             pkgs.runCommand "prstat-hm-tmux-check" { } ''
               grep -E "^attach = \".*/bin/prstat-tmux attach --command claude\"$" ${renderedOf hmTmux}
               grep -E '^status = ".*/bin/prstat-tmux status"$' ${renderedOf hmTmux}

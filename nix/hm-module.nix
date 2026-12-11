@@ -86,8 +86,14 @@ in
         };
       })
       (lib.mkIf (cfg.tmux.enable && cfg.tmux.popupKey != null) {
+        assertions = [
+          {
+            assertion = config.programs.tmux.enable;
+            message = "programs.prstat.tmux.popupKey needs programs.tmux.enable = true.";
+          }
+        ];
         programs.tmux.extraConfig = ''
-          bind ${cfg.tmux.popupKey} display-popup -E -w 90% -h 85% -d "#{pane_current_path}" ${lib.getExe cfg.package}
+          bind ${lib.escapeShellArg cfg.tmux.popupKey} display-popup -E -w 90% -h 85% -d "#{pane_current_path}" ${lib.getExe cfg.package}
         '';
       })
     ]
