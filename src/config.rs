@@ -40,8 +40,23 @@ pub struct Config {
     pub ignore_reviewers: Vec<String>,
     pub local: LocalConfig,
     pub hooks: HooksConfig,
+    /// How the selected card shows a title too long to fit.
+    pub title_scroll: TitleScroll,
     /// Things in the file that still work but should change.
     pub warnings: Vec<String>,
+}
+
+/// `title_scroll`: how the selected card shows a title too long to fit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TitleScroll {
+    /// Scroll to the end, pause, and start over.
+    #[default]
+    Restart,
+    /// Loop continuously.
+    Wrap,
+    /// Cut it off with `…`.
+    Off,
 }
 
 /// `[hooks]`: commands run with `sh -c` for a PR.
@@ -78,6 +93,7 @@ impl Default for Config {
             ignore_reviewers: Vec::new(),
             local: LocalConfig::default(),
             hooks: HooksConfig::default(),
+            title_scroll: TitleScroll::default(),
             warnings: Vec::new(),
         }
     }
@@ -120,6 +136,7 @@ struct RawConfig {
     reviewers: Option<RawReviewers>,
     local: Option<RawLocal>,
     hooks: Option<RawHooks>,
+    title_scroll: Option<TitleScroll>,
 }
 
 #[derive(Deserialize)]
@@ -336,6 +353,7 @@ impl Config {
             ignore_reviewers: raw.reviewers.map(|r| r.ignore).unwrap_or_default(),
             local,
             hooks,
+            title_scroll: raw.title_scroll.unwrap_or_default(),
             warnings,
         })
     }
@@ -660,5 +678,33 @@ ignore = ["coderabbitai"]
     #[test]
     fn local_repo_key_must_be_owner_name() {
         assert!(Config::from_toml("[local.repos]\n\"abs\" = \"/p\"").is_err());
+    }
+    #[test]
+    fn title_scroll_defaults_to_restart() {
+        assert_eq!(
+            Config::from_toml("").unwrap().title_scroll,
+            TitleScroll::Restart
+        );
+        assert_eq!(Config::default().title_scroll, TitleScroll::Restart);
+    }
+
+    #[test]
+    fn title_scroll_parses_each_mode() {
+        for (s, m) in [
+            ("restart", TitleScroll::Restart),
+            ("wrap", TitleScroll::Wrap),
+            ("off", TitleScroll::Off),
+        ] {
+            let c = Config::from_toml(&format!("title_scroll = \"{s}\"")).unwrap();
+            assert_eq!(c.title_scroll, m);
+        }
+    }
+
+    #[test]
+    fn title_scroll_rejects_unknown_and_names_choices() {
+        let e = Config::from_toml("title_scroll = \"bounce\"").unwrap_err();
+        for want in ["restart", "wrap", "off"] {
+            assert!(e.contains(want), "{e}");
+        }
     }
 }

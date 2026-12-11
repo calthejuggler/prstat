@@ -107,6 +107,11 @@ repos = ["my-org/api", "my-org/*"]
 # Optional. Seconds between automatic refreshes; at least 30. Default 60.
 refresh_seconds = 60
 
+# Optional. How the selected card shows a title too long to fit:
+# "restart" scrolls to the end, pauses, and starts over; "wrap" loops
+# continuously; "off" cuts it off with "…". Default "restart".
+title_scroll = "restart"
+
 # Optional. For GitHub Enterprise; must be https. Default https://api.github.com/graphql
 # api_url = "https://github.example.com/api/graphql"
 
