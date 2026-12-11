@@ -368,6 +368,16 @@ mod tests {
     }
 
     #[test]
+    fn attach_refuses_unconfigured_repo_without_running_anything() {
+        let mut t = target();
+        t.repo_path = None;
+        let f = Fake::default();
+        let e = attach(&f, &Settings::default(), &t, true).unwrap_err();
+        assert_eq!(e, "add \"O/R\" to [local.repos] to start sessions");
+        assert!(f.calls().is_empty());
+    }
+
+    #[test]
     fn attach_refuses_fork_without_running_anything() {
         let mut t = target();
         t.fork = true;
