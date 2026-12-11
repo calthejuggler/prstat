@@ -312,6 +312,12 @@ cargo clippy --all-targets -- -D warnings
 nix flake check          # builds the package and evaluates the Home Manager module
 ```
 
+`nix develop` installs git hooks with [lefthook](https://lefthook.dev) (see
+`lefthook.yml`). Outside the dev shell, run `lefthook install` once. Before each
+commit, the pre-commit hook formats the staged Rust and Nix files and adds the
+fixes to the commit. Before each push, the pre-push hook runs clippy and the
+tests. CI runs rustfmt, clippy and the tests on Linux and macOS.
+
 `classify.rs` holds the column rules and does no I/O. Everything that talks to
 GitHub is in `github/`, and tests replay JSON from `tests/fixtures` through a
 fake API instead of calling it. `tui/app.rs` is key handling with no terminal,

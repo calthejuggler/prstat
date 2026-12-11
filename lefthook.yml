@@ -1,0 +1,22 @@
+# Git hooks, managed by lefthook (https://lefthook.dev).
+# The dev shell installs them; outside it, run `lefthook install` once.
+
+pre-commit:
+  parallel: true
+  commands:
+    rustfmt:
+      glob: "*.rs"
+      run: rustfmt --edition 2024 {staged_files}
+      stage_fixed: true
+    nixfmt:
+      glob: "*.nix"
+      run: nixfmt {staged_files}
+      stage_fixed: true
+
+pre-push:
+  piped: true
+  commands:
+    clippy:
+      run: cargo clippy --locked --all-targets -- -D warnings
+    test:
+      run: cargo test --locked --all-targets

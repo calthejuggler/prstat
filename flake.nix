@@ -91,7 +91,12 @@
             bacon
             gcc
             pkg-config
+            lefthook
+            nixfmt
           ];
+          shellHook = ''
+            lefthook install >/dev/null
+          '';
         };
       });
     };
