@@ -89,7 +89,8 @@ mod tests {
     use crate::model::testutil::{bot, comment, pr};
 
     const STATUS: &str = "<!-- review-bot:review-status -->\n**Review submitted**\n\nThe automated review has been submitted.\n\nHead: `61e06b0dc672` | Updated: 2026-12-09 15:55 UTC";
-    const Q: &str = "<!-- review-bot:question id=abc data=xyz -->\n\n**Question Q1 — Can it stay?**";
+    const Q: &str =
+        "<!-- review-bot:question id=abc data=xyz -->\n\n**Question Q1 — Can it stay?**";
     const BOT: &str = "review-bot";
 
     #[test]

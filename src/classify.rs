@@ -325,7 +325,8 @@ mod tests {
     const BOT: &str = "review-bot";
     const SUBMITTED: &str = "<!-- review-bot:review-status -->\n**Review submitted**\n\nThe automated review has been submitted.\n\nHead: `61e06b0dc672` | Updated: 2026-12-09 15:55 UTC";
     const REVIEWING: &str = "<!-- review-bot:review-status -->\n**Review in progress**";
-    const Q: &str = "<!-- review-bot:question id=abc data=xyz -->\n\n**Question Q1 — Can it stay?**";
+    const Q: &str =
+        "<!-- review-bot:question id=abc data=xyz -->\n\n**Question Q1 — Can it stay?**";
 
     fn col(p: &PullRequest) -> Column {
         classify(p, &cfg()).column
