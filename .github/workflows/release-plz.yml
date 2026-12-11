@@ -38,6 +38,13 @@ jobs:
         env:
           RELEASES: ${{ steps.release-plz.outputs.releases }}
         run: echo "tag=$(jq -r '.[0].tag' <<<"$RELEASES")" >> "$GITHUB_OUTPUT"
+      # Flakes can't follow "the latest tag", so the release branch does: nix users track it to get releases only.
+      - name: Move the release branch to the new tag
+        if: steps.tag.outputs.tag
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "+refs/tags/${TAG}^{commit}:refs/heads/release"
 
   # Keeps a release PR open that bumps the version and CHANGELOG.md from conventional commits.
   release-pr:

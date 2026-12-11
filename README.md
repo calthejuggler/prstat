@@ -28,8 +28,12 @@ Or with Home Manager, which can also write the config file for you. In your
 flake:
 
 ```nix
-inputs.prstat.url = "github:calthejuggler/prstat";
+inputs.prstat.url = "github:calthejuggler/prstat/release";
 ```
+
+The `release` branch always points at the latest release, so `nix flake
+update` only moves you to released versions. Use `github:calthejuggler/prstat`
+to track `main` instead.
 
 and in your Home Manager configuration:
 
