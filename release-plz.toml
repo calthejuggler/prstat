@@ -1,0 +1,5 @@
+[workspace]
+# prstat is not on crates.io: read released versions from git tags (v{{ version }}).
+git_only = true
+# A binary crate has no public API for cargo-semver-checks to guard.
+semver_check = false

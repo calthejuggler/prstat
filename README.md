@@ -66,6 +66,13 @@ works if prstat's own pinned nixpkgs is used, so don't set
 `inputs.prstat.inputs.nixpkgs.follows`. Setting it still works, but Nix then
 builds prstat locally.
 
+### Prebuilt binaries
+
+Each [release](https://github.com/calthejuggler/prstat/releases) has static
+binaries for Linux (x86_64, aarch64) and macOS (Intel, Apple silicon), each with
+a `.sha256` checksum. Unpack the archive and put `prstat` and `prstat-tmux` on
+your `PATH`.
+
 ### From source
 
 You need Rust 1.88 or newer and a C compiler (on Debian `apt install
@@ -318,6 +325,11 @@ commit, the pre-commit hook formats the staged Rust and Nix files and adds the
 fixes to the commit. Before each push, the pre-push hook runs clippy and the
 tests. CI runs rustfmt, clippy and the tests on Linux and macOS. It also runs
 `nix flake check` and pushes the build to Cachix.
+
+Releases are made by [release-plz](https://release-plz.dev), so don't bump the
+version by hand. It keeps a release PR open that bumps `Cargo.toml` and
+`CHANGELOG.md` from the conventional commits since the last tag. Merging that PR
+tags `vX.Y.Z`, publishes a GitHub release and attaches the binaries.
 
 `classify.rs` holds the column rules and does no I/O. Everything that talks to
 GitHub is in `github/`, and tests replay JSON from `tests/fixtures` through a
