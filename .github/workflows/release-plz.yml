@@ -3,13 +3,18 @@ name: Release-plz
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to rebuild and re-upload the binaries for, e.g. v0.2.7
+        required: true
 
 jobs:
   # Tags and publishes a GitHub release for any version in Cargo.toml that has no tag yet.
   # No concurrency group: cancelling a pending run could skip a release.
   release:
     name: release
-    if: github.repository_owner == 'calthejuggler'
+    if: github.event_name == 'push' && github.repository_owner == 'calthejuggler'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -37,7 +42,7 @@ jobs:
   # Keeps a release PR open that bumps the version and CHANGELOG.md from conventional commits.
   release-pr:
     name: release PR
-    if: github.repository_owner == 'calthejuggler'
+    if: github.event_name == 'push' && github.repository_owner == 'calthejuggler'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -61,7 +66,8 @@ jobs:
   binaries:
     name: binaries (${{ matrix.target }})
     needs: release
-    if: needs.release.outputs.tag != ''
+    # always(): on workflow_dispatch the release job is skipped, which would otherwise skip this one.
+    if: always() && (inputs.tag || needs.release.outputs.tag)
     strategy:
       fail-fast: false
       matrix:
@@ -77,10 +83,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
+    env:
+      TAG: ${{ inputs.tag || needs.release.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.release.outputs.tag }}
+          ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -89,8 +97,10 @@ jobs:
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: prstat,prstat-tmux
+          # The default, cross, assumes an x86_64 host and fails on the arm runner.
+          build-tool: cargo
           target: ${{ matrix.target }}
           archive: prstat-$tag-$target
-          ref: refs/tags/${{ needs.release.outputs.tag }}
+          ref: refs/tags/${{ env.TAG }}
           checksum: sha256
           token: ${{ secrets.GITHUB_TOKEN }}
