@@ -1,6 +1,7 @@
 //! Drawing the board.
 
 use crate::list::Card;
+use crate::local::scan::Presence;
 use crate::model::PullRequest;
 use crate::tui::app::{App, Mode};
 use crate::tui::theme::{
@@ -24,6 +25,10 @@ const HELP: &[(&str, &str)] = &[
     ("j k / ↓ ↑", "Move within a column"),
     ("g G", "Top / bottom of column"),
     ("enter o", "Open the PR in the browser"),
+    (
+        "a",
+        "Attach to the PR's tmux session, starting one if needed",
+    ),
     ("r", ""), // filled in with the bot's name
     ("y", "Copy the PR URL"),
     ("R", "Refresh now"),
@@ -98,7 +103,7 @@ pub fn render(app: &App, frame: &mut Frame, now: DateTime<Utc>) {
     let bot = app.bot_name.as_deref().unwrap_or("review");
     frame.render_widget(
         Paragraph::new(format!(
-            "hjkl/arrows move  enter open  r ready for {bot}  y copy url  R refresh  ? help  q quit"
+            "hjkl/arrows move  enter open  a attach  r ready for {bot}  y copy url  R refresh  ? help  q quit"
         ))
         .style(Style::new().fg(HINT_FG)),
         hint,
@@ -148,11 +153,19 @@ fn render_column(app: &App, ci: usize, rect: Rect, frame: &mut Frame, now: DateT
             width: body.width,
             height: CARD_HEIGHT,
         };
-        render_card(card, active && i == row, r, frame, now);
+        let presence = app.sessions.get(&card.pr.repo, &card.pr.head_ref);
+        render_card(card, presence, active && i == row, r, frame, now);
     }
 }
 
-fn render_card(card: &Card, selected: bool, r: Rect, frame: &mut Frame, now: DateTime<Utc>) {
+fn render_card(
+    card: &Card,
+    presence: Option<&Presence>,
+    selected: bool,
+    r: Rect,
+    frame: &mut Frame,
+    now: DateTime<Utc>,
+) {
     let color = theme::column_color(card.class.column);
     let block = if selected {
         Block::bordered()
@@ -167,6 +180,16 @@ fn render_card(card: &Card, selected: bool, r: Rect, frame: &mut Frame, now: Dat
     let name = card.pr.repo.rsplit('/').next().unwrap_or(&card.pr.repo);
     let left = format!("{name} #{}", card.pr.number);
     let mut badges: Vec<Span> = Vec::new();
+    match presence {
+        Some(Presence::Live { .. }) => badges.push(Span::styled(
+            "●",
+            Style::new().fg(color).add_modifier(Modifier::BOLD),
+        )),
+        Some(Presence::Worktree { .. }) => {
+            badges.push(Span::styled("○", Style::new().fg(MUTED_FG)));
+        }
+        None => {}
+    }
     if card.pr.is_draft {
         badges.push(Span::styled("draft", Style::new().fg(MUTED_FG)));
     }
@@ -340,6 +363,7 @@ mod tests {
     use super::*;
     use crate::classify::{Column, Reason};
     use crate::list::testutil::card;
+    use crate::local::scan::SessionIndex;
     use crate::model::testutil::cfg;
     use crate::tui::app::{App, Mode};
     use crate::tui::theme;
@@ -472,6 +496,62 @@ mod tests {
         assert!(s.contains("rate limited by GitHub"), "{s}");
         assert!(s.contains("updated 09:08:07"), "{s}");
         assert!(s.contains("auto-refresh paused until 14:32"), "{s}");
+    }
+
+    fn with_presence(presence: Presence) -> App {
+        let mut app = sample();
+        let mut idx = SessionIndex::default();
+        idx.insert("o/r", "feat/x", presence);
+        app.on_sessions(idx);
+        app
+    }
+
+    fn line_with<'a>(s: &'a str, needle: &str) -> &'a str {
+        s.lines().find(|l| l.contains(needle)).unwrap_or("")
+    }
+
+    #[test]
+    fn live_marker() {
+        let app = with_presence(Presence::Live {
+            target: "%1".into(),
+            session: "x".into(),
+        });
+        let s = draw(&app, 140, 20);
+        assert!(line_with(&s, "r #1").contains('●'), "{s}");
+        // Both cards share a screen row; only the second card's part counts.
+        let second = line_with(&s, "api #6134")
+            .split("api #6134")
+            .nth(1)
+            .unwrap();
+        assert!(!second.contains('●'), "{s}");
+    }
+
+    #[test]
+    fn worktree_marker() {
+        let app = with_presence(Presence::Worktree {
+            path: "/r/wt/x".into(),
+        });
+        let s = draw(&app, 140, 20);
+        assert!(line_with(&s, "r #1").contains('○'), "{s}");
+    }
+
+    #[test]
+    fn no_marker_without_session() {
+        let s = draw(&sample(), 140, 20);
+        assert!(!s.contains('●') && !s.contains('○'), "{s}");
+    }
+
+    #[test]
+    fn hint_lists_attach() {
+        assert!(draw(&sample(), 140, 20).contains("a attach"));
+    }
+
+    #[test]
+    fn help_lists_attach() {
+        let mut app = sample();
+        app.mode = Mode::Help;
+        let s = draw(&app, 140, 30);
+        assert!(s.contains("Attach to the PR's tmux session"), "{s}");
     }
 
     #[test]
