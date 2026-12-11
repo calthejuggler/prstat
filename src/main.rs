@@ -37,6 +37,9 @@ fn main() -> Result<()> {
         .install()?;
     let cli = Cli::parse();
     let cfg = Config::load(cli.config.as_deref())?;
+    for w in &cfg.warnings {
+        eprintln!("prstat: {w}");
+    }
     let client = Client::new(&cfg.api_url, resolve_token(&cfg.api_url)?);
     match cli.command {
         Some(Command::List { json }) => {

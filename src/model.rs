@@ -151,6 +151,7 @@ pub mod testutil {
             ignore_reviewers: vec!["coderabbitai".into()],
             local: crate::config::LocalConfig::default(),
             hooks: crate::config::HooksConfig::default(),
+            warnings: Vec::new(),
         }
     }
 }

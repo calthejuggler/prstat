@@ -188,7 +188,7 @@ than the PR's current head.
 | `j` `k` / `↓` `↑` | Move within a column |
 | `g` `G` | Top / bottom of column |
 | `enter` `o` | Open the PR in the browser |
-| `a` | Attach to the PR's tmux session, starting one if needed (see [tmux sessions](#tmux-sessions)) |
+| `a` | Run the attach hook for the PR (see [Hooks](#hooks)) |
 | `r` | Mark ready and request the bot (asks first: Enter confirms, any other key cancels) |
 | `y` | Copy the PR URL |
 | `R` | Refresh now |
@@ -247,65 +247,6 @@ the status line says so once. It is stopped after 10 seconds.
 For a ready-made setup that gives each PR a git worktree and a terminal
 session, see [prstat-tmux](docs/prstat-tmux.md), which is installed with
 prstat.
-
-## tmux sessions
-
-If you work each PR in its own git worktree with a tmux session, prstat can
-show which PRs have one and take you there.
-
-A card shows `●` when a tmux pane is in a checkout of the PR's branch, and `○`
-when a worktree of a configured repo has the branch but no pane is in it.
-prstat looks at tmux and git every 5 seconds in the background. Seeing and
-jumping to sessions works for any repository: prstat matches each pane's
-branch and `origin` remote to the PR.
-
-`a` on a card:
-
-- **Live session:** switches your tmux client to that pane.
-- **Worktree, no session:** starts a tmux session in the worktree, then
-  switches to it.
-- **Neither:** fetches the branch, adds a worktree on it, starts a session
-  there and switches to it. If your local branch is only behind `origin`, it's
-  fast-forwarded first. If it has diverged, it's used as it is and the status
-  line says so. Local commits are never discarded.
-
-In a tmux popup (`display-popup -E … prstat`), prstat quits after `a` has
-switched you, so the popup closes instead of covering the session. If the
-switch fails, it stays open and shows the error.
-
-Outside tmux, `a` still starts the session (detached) and the status line
-shows the `tmux attach` command. prstat doesn't start sessions for PRs from
-forks.
-
-Starting needs the repository in `[local.repos]`:
-
-```toml
-[local]
-# "owner/name" = path to its main clone. `~` means your home directory.
-repos = { "my-org/api" = "~/code/api" }
-
-# All optional; these are the defaults.
-command = "claude"                                    # run in the new session
-worktree_dir = "{repo_path}/.claude/worktrees/{name}" # where new worktrees go
-session_name = "{name}"                               # the tmux session name
-
-# Optional. Replaces the worktree and session steps with your own command,
-# run with `sh -c` in the repo's main clone. It runs whenever the PR has no
-# live session, so it must cope with the worktree already existing.
-# start = "my-start {repo} {branch} {path} {name}"
-```
-
-Placeholders: `{repo}` (`owner/name`), `{repo_path}`, `{branch}`, `{number}`,
-`{name}`, and `{path}` (the worktree path; only in `start`). In `command` and
-`start` every value is shell-quoted. `~` at the start of `worktree_dir` means
-your home directory. `{name}` is an existing worktree's directory name, or
-else the last part of the branch (`feat/x/add-login` gives `add-login`) with
-`.`, `:`, `#`, `/` and spaces turned into `-`; either way `-<number>` is added
-if another worktree or session already has that name.
-
-git runs without prompting: a fetch that needs a password or an unknown ssh
-host key fails with git's message instead of asking, and any git or tmux
-command still running after 60 seconds is stopped.
 
 ## Cache
 

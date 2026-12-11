@@ -16,8 +16,8 @@ pub struct Started {
 
 /// Makes sure `pr` has a session: creates its worktree on the PR branch if
 /// there is none (fast-forwarding a local branch that is only behind), then
-/// runs `settings.command` in a new detached tmux session. With
-/// `settings.start` set, runs that instead. Does not switch to the session.
+/// runs `settings.command` in a new detached tmux session. Does not switch
+/// to the session.
 pub fn start(
     run: &dyn Run,
     local: &Settings,
@@ -77,15 +77,6 @@ pub fn start(
         |p| p.display().to_string(),
     );
     let session = session_for(&name);
-
-    if let Some(script) = &local.start {
-        let cmd = expand_with(script, &name, Some(&path), true);
-        run.run("sh", &["-c", &cmd], Some(repo_path))?;
-        return Ok(Started {
-            session,
-            warning: None,
-        });
-    }
 
     let mut warning = None;
     if existing.is_none() {
@@ -341,22 +332,6 @@ mod tests {
         assert_eq!(
             start(&f, &l, &SessionIndex::default(), &p).unwrap().session,
             "x"
-        );
-    }
-
-    #[test]
-    fn custom_start_script() {
-        let mut l = local();
-        l.start = Some("mk {branch} {path}".into());
-        let mut p = pr();
-        p.branch = "a b".into();
-        let script = "mk 'a b' '/r/.claude/worktrees/a-b'";
-        let f = Fake::default().ok(&Fake::key("sh", &["-c", script], Some("/r")), "");
-        let s = start(&f, &l, &SessionIndex::default(), &p).unwrap();
-        assert_eq!(s.session, "a-b");
-        assert_eq!(
-            f.calls(),
-            vec![Fake::key("sh", &["-c", script], Some("/r"))]
         );
     }
 

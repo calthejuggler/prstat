@@ -1,7 +1,7 @@
 //! `{placeholder}` templates for worktree paths, session names and commands.
 
-/// Every placeholder a template may use. `{path}` is only for `start`.
-pub const KEYS: &[&str] = &["repo", "repo_path", "branch", "number", "name", "path"];
+/// Every placeholder a template may use.
+pub const KEYS: &[&str] = &["repo", "repo_path", "branch", "number", "name"];
 
 /// Checks that `template` uses only `allowed` placeholders.
 pub fn check(template: &str, allowed: &[&str]) -> Result<(), String> {

@@ -1,5 +1,5 @@
 //! prstat-tmux: a tmux session and git worktree per PR, driven by prstat's
-//! hooks. The board itself doesn't use this beyond its built-in fallback.
+//! hooks. The board itself doesn't use this.
 
 pub mod name;
 pub mod scan;
@@ -20,9 +20,6 @@ pub struct Settings {
     pub command: String,
     pub worktree_dir: String,
     pub session_name: String,
-    /// The board's `[local] start` script, replacing the worktree and
-    /// session steps. Not offered by the prstat-tmux binary.
-    pub start: Option<String>,
 }
 
 impl Default for Settings {
@@ -31,7 +28,6 @@ impl Default for Settings {
             command: "claude".into(),
             worktree_dir: "{repo_path}/.claude/worktrees/{name}".into(),
             session_name: "{name}".into(),
-            start: None,
         }
     }
 }

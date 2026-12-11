@@ -27,7 +27,7 @@ const HELP: &[(&str, &str)] = &[
     ("enter o", "Open the PR in the browser"),
     (
         "a",
-        "Attach to the PR's tmux session, starting one if needed",
+        "Run the attach hook for the PR (see [hooks] in the README)",
     ),
     ("r", ""), // filled in with the bot's name
     ("y", "Copy the PR URL"),
@@ -545,7 +545,7 @@ mod tests {
         let mut app = sample();
         app.mode = Mode::Help;
         let s = draw(&app, 140, 30);
-        assert!(s.contains("Attach to the PR's tmux session"), "{s}");
+        assert!(s.contains("Run the attach hook"), "{s}");
     }
 
     #[test]

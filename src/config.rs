@@ -2,7 +2,6 @@
 //!
 //! The file is only ever read. Under Nix it is a read-only store path.
 
-use crate::tmux::template;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io;
@@ -41,6 +40,8 @@ pub struct Config {
     pub ignore_reviewers: Vec<String>,
     pub local: LocalConfig,
     pub hooks: HooksConfig,
+    /// Things in the file that still work but should change.
+    pub warnings: Vec<String>,
 }
 
 /// `[hooks]`: commands run with `sh -c` for a PR.
@@ -52,27 +53,11 @@ pub struct HooksConfig {
     pub status: Option<String>,
 }
 
-/// `[local]`: where repos live and how to start a tmux session for a PR.
-#[derive(Debug, Clone, PartialEq)]
+/// `[local]`: where your clones live, for hooks.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct LocalConfig {
     /// `owner/name` (lowercased) to the main clone's path, `~` expanded.
     pub repos: BTreeMap<String, PathBuf>,
-    pub command: String,
-    pub worktree_dir: String,
-    pub session_name: String,
-    pub start: Option<String>,
-}
-
-impl Default for LocalConfig {
-    fn default() -> LocalConfig {
-        LocalConfig {
-            repos: BTreeMap::new(),
-            command: "claude".into(),
-            worktree_dir: "{repo_path}/.claude/worktrees/{name}".into(),
-            session_name: "{name}".into(),
-            start: None,
-        }
-    }
 }
 
 impl LocalConfig {
@@ -93,6 +78,7 @@ impl Default for Config {
             ignore_reviewers: Vec::new(),
             local: LocalConfig::default(),
             hooks: HooksConfig::default(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -178,9 +164,14 @@ fn expand_home(path: &str, home: Option<&str>) -> PathBuf {
     }
 }
 
-fn parse_local(raw: Option<RawLocal>, home: Option<&str>) -> Result<LocalConfig, String> {
-    let d = LocalConfig::default();
-    let Some(raw) = raw else { return Ok(d) };
+/// `[local]`, and a warning for each retired key it still sets.
+fn parse_local(
+    raw: Option<RawLocal>,
+    home: Option<&str>,
+) -> Result<(LocalConfig, Vec<String>), String> {
+    let Some(raw) = raw else {
+        return Ok((LocalConfig::default(), Vec::new()));
+    };
     let mut repos = BTreeMap::new();
     for (repo, path) in raw.repos {
         match parse_repo(&repo) {
@@ -193,33 +184,24 @@ fn parse_local(raw: Option<RawLocal>, home: Option<&str>) -> Result<LocalConfig,
         }
         repos.insert(repo.to_lowercase(), expand_home(&path, home));
     }
-    let local = LocalConfig {
-        repos,
-        command: raw.command.unwrap_or(d.command),
-        worktree_dir: raw.worktree_dir.map_or(d.worktree_dir, |w| {
-            expand_home(&w, home).to_string_lossy().into_owned()
-        }),
-        session_name: raw.session_name.unwrap_or(d.session_name),
-        start: raw.start,
-    };
-    let no_path: Vec<&str> = template::KEYS
-        .iter()
-        .copied()
-        .filter(|k| *k != "path")
-        .collect();
-    for (key, value, allowed) in [
-        ("command", Some(&local.command), &no_path[..]),
-        ("worktree_dir", Some(&local.worktree_dir), &no_path[..]),
-        ("session_name", Some(&local.session_name), &no_path[..]),
-        ("start", local.start.as_ref(), template::KEYS),
+    // Retired in 0.2.0, when sessions moved to hooks and prstat-tmux. Still
+    // accepted so an older config keeps loading.
+    let mut warnings = Vec::new();
+    for (key, set, flag) in [
+        ("command", raw.command.is_some(), "--command"),
+        ("worktree_dir", raw.worktree_dir.is_some(), "--worktree-dir"),
+        ("session_name", raw.session_name.is_some(), "--session-name"),
     ] {
-        let Some(v) = value else { continue };
-        if v.trim().is_empty() {
-            return Err(format!("[local] `{key}` is empty"));
+        if set {
+            warnings.push(format!(
+                "[local] `{key}` is no longer used; pass it to prstat-tmux as {flag}"
+            ));
         }
-        template::check(v, allowed).map_err(|e| format!("[local] `{key}`: {e}"))?;
     }
-    Ok(local)
+    if raw.start.is_some() {
+        warnings.push("[local] `start` is no longer used; set [hooks] attach instead".into());
+    }
+    Ok((LocalConfig { repos }, warnings))
 }
 
 #[derive(Deserialize)]
@@ -337,7 +319,7 @@ impl Config {
         if let Some(url) = &raw.api_url {
             check_api_url(url)?;
         }
-        let local = parse_local(raw.local, home)?;
+        let (local, warnings) = parse_local(raw.local, home)?;
         let hooks = parse_hooks(raw.hooks)?;
         let bot = raw.bot.map(|b| BotConfig {
             name: b.name.unwrap_or_else(|| b.login.clone()),
@@ -354,6 +336,7 @@ impl Config {
             ignore_reviewers: raw.reviewers.map(|r| r.ignore).unwrap_or_default(),
             local,
             hooks,
+            warnings,
         })
     }
 
@@ -623,6 +606,24 @@ ignore = ["coderabbitai"]
     }
 
     #[test]
+    fn retired_local_keys_load_with_a_warning() {
+        let c = Config::from_toml(
+            "[local]\ncommand = \"x\"\nworktree_dir = \"y\"\nsession_name = \"z\"\nstart = \"s\"",
+        )
+        .unwrap();
+        assert_eq!(
+            c.warnings,
+            vec![
+                "[local] `command` is no longer used; pass it to prstat-tmux as --command",
+                "[local] `worktree_dir` is no longer used; pass it to prstat-tmux as --worktree-dir",
+                "[local] `session_name` is no longer used; pass it to prstat-tmux as --session-name",
+                "[local] `start` is no longer used; set [hooks] attach instead",
+            ]
+        );
+        assert!(Config::from_toml("").unwrap().warnings.is_empty());
+    }
+
+    #[test]
     fn hooks_parse() {
         let c = Config::from_toml("[hooks]\nattach = \"a\"\nstatus = \"s\"").unwrap();
         assert_eq!(c.hooks.attach.as_deref(), Some("a"));
@@ -640,10 +641,6 @@ ignore = ["coderabbitai"]
     #[test]
     fn local_defaults() {
         let l = Config::from_toml("").unwrap().local;
-        assert_eq!(l.command, "claude");
-        assert_eq!(l.worktree_dir, "{repo_path}/.claude/worktrees/{name}");
-        assert_eq!(l.session_name, "{name}");
-        assert_eq!(l.start, None);
         assert!(l.repos.is_empty());
     }
 
@@ -656,34 +653,8 @@ ignore = ["coderabbitai"]
     }
 
     #[test]
-    fn worktree_dir_expands_home() {
-        let c = Config::from_toml_with_home("[local]\nworktree_dir = \"~/wt/{name}\"", Some("/h"))
-            .unwrap();
-        assert_eq!(c.local.worktree_dir, "/h/wt/{name}");
-    }
-
-    #[test]
     fn local_unknown_key_rejected() {
         assert!(Config::from_toml("[local]\ncomand = \"x\"").is_err());
-    }
-
-    #[test]
-    fn empty_command_rejected() {
-        let e = Config::from_toml("[local]\ncommand = \" \"").unwrap_err();
-        assert_eq!(e, "[local] `command` is empty");
-    }
-
-    #[test]
-    fn path_only_in_start() {
-        let e = Config::from_toml("[local]\nworktree_dir = \"{path}\"").unwrap_err();
-        assert!(e.contains("{path}"), "{e}");
-        assert!(Config::from_toml("[local]\nstart = \"x {path}\"").is_ok());
-    }
-
-    #[test]
-    fn unknown_placeholder_rejected() {
-        let e = Config::from_toml("[local]\nsession_name = \"{nmae}\"").unwrap_err();
-        assert!(e.contains("{nmae}"), "{e}");
     }
 
     #[test]

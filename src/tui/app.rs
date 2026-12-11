@@ -5,7 +5,6 @@ use crate::config::Config;
 use crate::hooks::{Marker, Markers};
 use crate::list::{Card, visible_columns};
 use crate::model::PullRequest;
-use crate::tmux::scan::SessionIndex;
 use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::BTreeSet;
@@ -56,17 +55,10 @@ pub struct App {
     pub bot_name: Option<String>,
     /// Automatic refresh is held off until then (rate limiting).
     pub paused_until: Option<DateTime<Local>>,
-    /// The latest scan of tmux sessions and worktrees.
-    pub sessions: SessionIndex,
     /// PR ids whose session is being started.
     pub starting: BTreeSet<String>,
-    /// Quit once `a` has switched tmux away: set when running in a popup,
-    /// which would otherwise stay open over the session.
-    pub exit_on_attach: bool,
-    /// Card markers: from the status hook, else from `sessions`.
+    /// Card markers from the status hook.
     pub markers: Markers,
-    /// Markers come from the status hook.
-    status_hook: bool,
 }
 
 impl App {
@@ -82,16 +74,14 @@ impl App {
             last_refresh: None,
             error: None,
             action_error: None,
-            message: None,
+            // Until the first key press.
+            message: (!cfg.warnings.is_empty()).then(|| cfg.warnings.join(" · ")),
             hidden: 0,
             cached: false,
             bot_name: cfg.bot.as_ref().map(|b| b.name.clone()),
             paused_until: None,
-            sessions: SessionIndex::default(),
             starting: BTreeSet::new(),
-            exit_on_attach: false,
             markers: Markers::default(),
-            status_hook: cfg.hooks.status.is_some(),
         }
     }
 
@@ -239,22 +229,6 @@ impl App {
         self.cached = true;
     }
 
-    /// The PR's session or worktree. None for a fork PR: its branch name
-    /// says nothing about local branches of the same name (often `main`).
-    pub fn presence(&self, pr: &PullRequest) -> Option<&crate::tmux::scan::Presence> {
-        if pr.is_cross_repository {
-            return None;
-        }
-        self.sessions.get(&pr.repo, &pr.head_ref)
-    }
-
-    pub fn on_sessions(&mut self, index: SessionIndex) {
-        if !self.status_hook {
-            self.markers = Markers::parse(&crate::tmux::status_lines(&index));
-        }
-        self.sessions = index;
-    }
-
     pub fn on_markers(&mut self, markers: Markers) {
         self.markers = markers;
     }
@@ -264,18 +238,10 @@ impl App {
         self.markers.for_pr(pr)
     }
 
-    /// A session start for `pr_id` finished; `switched` says tmux moved to
-    /// it. Returns whether the board should quit.
-    pub fn on_started(
-        &mut self,
-        pr_id: &str,
-        result: Result<String, String>,
-        switched: bool,
-    ) -> bool {
+    /// The attach hook for `pr_id` finished.
+    pub fn on_started(&mut self, pr_id: &str, result: Result<String, String>) {
         self.starting.remove(pr_id);
-        let ok = result.is_ok();
         self.on_action_done(result);
-        ok && switched && self.exit_on_attach
     }
 
     pub fn on_action_done(&mut self, result: Result<String, String>) {
@@ -419,6 +385,14 @@ mod tests {
     }
 
     #[test]
+    fn config_warnings_show_at_start() {
+        let mut c = cfg();
+        c.warnings = vec!["one".into(), "two".into()];
+        assert_eq!(App::new(&c).message.as_deref(), Some("one · two"));
+        assert_eq!(App::new(&cfg()).message, None);
+    }
+
+    #[test]
     fn a_ignored_while_starting() {
         let mut app = loaded();
         let id = app.selected().unwrap().pr.id.clone();
@@ -431,70 +405,12 @@ mod tests {
         let mut app = loaded();
         app.starting.insert("PR_1".into());
         app.starting.insert("PR_2".into());
-        app.on_started("PR_1", Ok("started x".into()), false);
+        app.on_started("PR_1", Ok("started x".into()));
         assert_eq!(app.message.as_deref(), Some("started x"));
         assert!(!app.starting.contains("PR_1"));
-        app.on_started("PR_2", Err("boom".into()), false);
+        app.on_started("PR_2", Err("boom".into()));
         assert_eq!(app.action_error.as_deref(), Some("boom"));
         assert!(app.starting.is_empty());
-    }
-
-    #[test]
-    fn exits_after_switch_only_when_configured() {
-        let mut app = loaded();
-        assert!(!app.on_started("PR_1", Ok("started x".into()), true));
-        app.exit_on_attach = true;
-        assert!(app.on_started("PR_1", Ok("started x".into()), true));
-        assert!(!app.on_started("PR_1", Ok("started x".into()), false));
-        assert!(!app.on_started("PR_1", Err("boom".into()), false));
-    }
-
-    #[test]
-    fn fork_prs_have_no_presence() {
-        use crate::tmux::scan::Presence;
-        let live = Presence::Live {
-            target: "%1".into(),
-            session: "x".into(),
-        };
-        let mut app = loaded();
-        let mut idx = SessionIndex::default();
-        idx.insert("o/r", "feat/x", live.clone());
-        app.on_sessions(idx);
-        let mut p = crate::model::testutil::pr();
-        assert_eq!(app.presence(&p), Some(&live));
-        p.is_cross_repository = true;
-        assert_eq!(app.presence(&p), None);
-    }
-
-    #[test]
-    fn markers_follow_sessions_without_a_status_hook() {
-        use crate::hooks::Marker;
-        use crate::tmux::scan::Presence;
-        let worktree = Presence::Worktree { path: "/w".into() };
-        let mut idx = SessionIndex::default();
-        idx.insert("o/r", "feat/x", worktree);
-        let p = crate::model::testutil::pr();
-
-        let mut app = loaded();
-        app.on_sessions(idx.clone());
-        assert_eq!(app.marker(&p), Some(Marker::Idle));
-
-        let mut c = cfg();
-        c.hooks.status = Some("st".into());
-        let mut app = App::new(&c);
-        app.on_sessions(idx);
-        assert_eq!(app.marker(&p), None);
-        app.on_markers(crate::hooks::Markers::parse("o/r\tfeat/x\tactive\n"));
-        assert_eq!(app.marker(&p), Some(Marker::Active));
-    }
-
-    #[test]
-    fn on_sessions_replaces_index() {
-        let mut app = loaded();
-        let mut idx = crate::tmux::scan::SessionIndex::default();
-        idx.add_session("x");
-        app.on_sessions(idx.clone());
-        assert_eq!(app.sessions, idx);
     }
 
     #[test]

@@ -9,6 +9,7 @@
 use clap::{Parser, Subcommand};
 use prstat::run::{Run, System};
 use prstat::tmux::scan::scan;
+use prstat::tmux::template::{KEYS, check};
 use prstat::tmux::{Settings, Target, attach, in_popup, repos_from_env, status_lines};
 use std::io::Write;
 use std::process::ExitCode;
@@ -72,8 +73,14 @@ fn run(command: Command, sys: &dyn Run) -> Result<(), String> {
                 command,
                 worktree_dir: template(worktree_dir),
                 session_name,
-                start: None,
             };
+            for (flag, t) in [
+                ("--command", &settings.command),
+                ("--worktree-dir", &settings.worktree_dir),
+                ("--session-name", &settings.session_name),
+            ] {
+                check(t, KEYS).map_err(|e| format!("{flag}: {e}"))?;
+            }
             let target = Target::from_env(|k| std::env::var(k).ok())?;
             let tmux = std::env::var_os("TMUX");
             let in_tmux = tmux.as_deref().is_some_and(|v| !v.is_empty());
