@@ -10,6 +10,7 @@ self:
 let
   cfg = config.programs.prstat;
   toml = pkgs.formats.toml { };
+  tmuxBin = "${cfg.package}/bin/prstat-tmux";
 in
 {
   options.programs.prstat = {
@@ -20,6 +21,31 @@ in
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
       defaultText = lib.literalExpression "prstat.packages.\${system}.default";
       description = "The prstat package to install.";
+    };
+
+    tmux = {
+      enable = lib.mkEnableOption ''
+        prstat-tmux for the board's hooks: `a` switches to the PR's tmux
+        session, making a git worktree and session for it if needed, and
+        cards show which PRs have one. Sets `settings.hooks.attach` and
+        `settings.hooks.status` unless you set them yourself
+      '';
+
+      command = lib.mkOption {
+        type = lib.types.str;
+        default = "claude";
+        description = "What a new session runs (prstat-tmux's `--command`).";
+      };
+
+      popupKey = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "P";
+        description = ''
+          When set, binds prefix + this key to open the board in a tmux
+          popup (needs `programs.tmux.enable`). The popup closes after `a`.
+        '';
+      };
     };
 
     settings = lib.mkOption {
@@ -45,10 +71,25 @@ in
     };
   };
 
-  config = lib.mkIf cfg.enable {
-    home.packages = [ cfg.package ];
-    xdg.configFile."prstat/config.toml" = lib.mkIf (cfg.settings != { }) {
-      source = toml.generate "prstat-config.toml" cfg.settings;
-    };
-  };
+  config = lib.mkIf cfg.enable (
+    lib.mkMerge [
+      {
+        home.packages = [ cfg.package ];
+        xdg.configFile."prstat/config.toml" = lib.mkIf (cfg.settings != { }) {
+          source = toml.generate "prstat-config.toml" cfg.settings;
+        };
+      }
+      (lib.mkIf cfg.tmux.enable {
+        programs.prstat.settings.hooks = {
+          attach = lib.mkDefault "${tmuxBin} attach --command ${lib.escapeShellArg cfg.tmux.command}";
+          status = lib.mkDefault "${tmuxBin} status";
+        };
+      })
+      (lib.mkIf (cfg.tmux.enable && cfg.tmux.popupKey != null) {
+        programs.tmux.extraConfig = ''
+          bind ${cfg.tmux.popupKey} display-popup -E -w 90% -h 85% -d "#{pane_current_path}" ${lib.getExe cfg.package}
+        '';
+      })
+    ]
+  );
 }

@@ -41,26 +41,46 @@
         pkgs:
         let
           inherit (pkgs) lib;
-          # The Home Manager module, evaluated with just the two options it sets.
-          hm = lib.evalModules {
-            specialArgs = { inherit pkgs; };
-            modules = [
-              (import ./nix/hm-module.nix self)
-              {
-                options.home.packages = lib.mkOption { type = lib.types.listOf lib.types.package; };
-                options.xdg.configFile = lib.mkOption { type = lib.types.attrsOf lib.types.attrs; };
-                config.programs.prstat = {
-                  enable = true;
-                  settings = {
-                    repos = [ "a/b" ];
-                    bot.login = "x";
-                    reviewers.ignore = [ "y" ];
+          # The Home Manager module, evaluated with just the options it sets.
+          evalHm =
+            prstat:
+            lib.evalModules {
+              specialArgs = { inherit pkgs; };
+              modules = [
+                (import ./nix/hm-module.nix self)
+                {
+                  options.home.packages = lib.mkOption { type = lib.types.listOf lib.types.package; };
+                  options.xdg.configFile = lib.mkOption { type = lib.types.attrsOf lib.types.attrs; };
+                  options.programs.tmux.extraConfig = lib.mkOption {
+                    type = lib.types.lines;
+                    default = "";
                   };
-                };
-              }
-            ];
+                  config.programs.prstat = prstat;
+                }
+              ];
+            };
+          hm = evalHm {
+            enable = true;
+            settings = {
+              repos = [ "a/b" ];
+              bot.login = "x";
+              reviewers.ignore = [ "y" ];
+            };
           };
-          rendered = hm.config.xdg.configFile."prstat/config.toml".source;
+          hmTmux = evalHm {
+            enable = true;
+            tmux = {
+              enable = true;
+              popupKey = "P";
+            };
+          };
+          hmOwnHook = evalHm {
+            enable = true;
+            tmux.enable = true;
+            settings.hooks.attach = "mine";
+          };
+          renderedOf = h: h.config.xdg.configFile."prstat/config.toml".source;
+          rendered = renderedOf hm;
         in
         {
           # Builds the package, which runs the test suite.
@@ -73,6 +93,18 @@
               grep -F 'repos = ["a/b"]' ${rendered}
               grep -F 'login = "x"' ${rendered}
               grep -F 'ignore = ["y"]' ${rendered}
+              touch $out
+            '';
+          # tmux.enable fills in both hooks, a popup key binds the board, and
+          # a hook set by hand wins.
+          hm-tmux =
+            assert lib.hasInfix "display-popup -E" hmTmux.config.programs.tmux.extraConfig;
+            assert hmOwnHook.config.programs.tmux.extraConfig == "";
+            pkgs.runCommand "prstat-hm-tmux-check" { } ''
+              grep -E "^attach = \".*/bin/prstat-tmux attach --command claude\"$" ${renderedOf hmTmux}
+              grep -E '^status = ".*/bin/prstat-tmux status"$' ${renderedOf hmTmux}
+              grep -F 'attach = "mine"' ${renderedOf hmOwnHook}
+              grep -F 'prstat-tmux status' ${renderedOf hmOwnHook}
               touch $out
             '';
         }

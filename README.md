@@ -121,9 +121,14 @@ question_marker = "<!-- my-review-bot:question"
 # ordinary user accounts.
 ignore = ["coderabbitai", "github-actions"]
 
-# Optional: where your clones live, for `a` (see "tmux sessions" below).
+# Optional: where your clones live, passed to hooks (see "Hooks" below).
 [local]
 repos = { "my-org/api" = "~/code/api" }
+
+# Optional: commands for `a` and the card markers (see "Hooks" below).
+[hooks]
+attach = "prstat-tmux attach"
+status = "prstat-tmux status"
 ```
 
 Unknown keys are an error, so typos are caught.
@@ -199,6 +204,49 @@ API calls plus a refresh, and the status line says what was done.
 `y` copies through your terminal (OSC 52), so it works over SSH. In tmux you
 need `set -g set-clipboard on`. The status line says "copied" either way, as
 prstat can't tell whether the terminal took it.
+
+## Hooks
+
+Two optional commands let `a` and the card markers do whatever suits your
+setup. Each is run with `sh -c`, in the background, with stdin closed.
+
+```toml
+[hooks]
+attach = "my-attach"   # run when you press `a`
+status = "my-status"   # run every 5 seconds
+```
+
+**`attach`** gets the selected PR in environment variables:
+
+| Variable | Value |
+| --- | --- |
+| `PRSTAT_REPO` | `owner/name` |
+| `PRSTAT_NUMBER` | the PR number |
+| `PRSTAT_BRANCH` | the PR's head branch |
+| `PRSTAT_URL` | the PR's web address |
+| `PRSTAT_FORK` | `true` if the PR comes from a fork, else `false` |
+| `PRSTAT_REPO_PATH` | the repo's clone from `[local.repos]`, or empty |
+| `PRSTAT_REPOS` | every `[local.repos]` entry, one `owner/name<TAB>path` line each |
+
+When it exits 0, its last line of output goes on the status line. Otherwise
+the status line shows the first line of its error output. It is stopped after
+60 seconds, and `a` on the same PR does nothing while it runs.
+
+**`status`** gets `PRSTAT_REPOS` and prints one line per branch that has
+something going on:
+
+```
+owner/name<TAB>branch<TAB>active
+owner/name<TAB>branch<TAB>idle
+```
+
+A card shows `●` for `active` and `○` for `idle`. Other lines are ignored,
+and PRs from forks are never marked. If it fails, the last markers stay and
+the status line says so once. It is stopped after 10 seconds.
+
+For a ready-made setup that gives each PR a git worktree and a terminal
+session, see [prstat-tmux](docs/prstat-tmux.md), which is installed with
+prstat.
 
 ## tmux sessions
 
