@@ -9,4 +9,5 @@ pub mod github;
 pub mod list;
 pub mod local;
 pub mod model;
+pub mod run;
 pub mod tui;

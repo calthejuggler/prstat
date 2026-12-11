@@ -1,7 +1,7 @@
 //! Which PRs have a live tmux session, or at least a worktree.
 
-use super::run::Run;
 use crate::config::LocalConfig;
+use crate::run::Run;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -158,7 +158,7 @@ fn checkout(run: &dyn Run, path: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local::run::Fake;
+    use crate::run::Fake;
 
     const PANES: &str =
         "tmux list-panes -a -F #{pane_id}\t#{session_name}\t#{pane_active}\t#{pane_current_path}@-";

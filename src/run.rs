@@ -1,4 +1,4 @@
-//! Running `tmux` and `git`, behind a trait so tests can fake them.
+//! Running other programs, behind a trait so tests can fake them.
 
 use std::io::Read;
 use std::path::Path;
@@ -8,8 +8,19 @@ use std::time::{Duration, Instant};
 
 pub trait Run: Send + Sync {
     /// stdout on exit 0; otherwise the first non-empty stderr line, or why
-    /// the program couldn't be started.
-    fn run(&self, program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String, String>;
+    /// the program couldn't be started. `env` is added to the inherited
+    /// environment.
+    fn run_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: Option<&Path>,
+        env: &[(String, String)],
+    ) -> Result<String, String>;
+
+    fn run(&self, program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
+        self.run_env(program, args, cwd, &[])
+    }
 }
 
 /// Runs real processes.
@@ -28,7 +39,13 @@ impl Default for System {
 }
 
 impl Run for System {
-    fn run(&self, program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
+    fn run_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: Option<&Path>,
+        env: &[(String, String)],
+    ) -> Result<String, String> {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .stdin(Stdio::null())
@@ -43,6 +60,7 @@ impl Run for System {
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
+        cmd.envs(env.iter().map(|(k, v)| (k, v)));
         let mut child = cmd.spawn().map_err(|e| format!("{program}: {e}"))?;
         // Each pipe is drained on its own thread so a full one can't stall the child.
         let stdout = drain(child.stdout.take());
@@ -96,6 +114,7 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<String> {
 pub struct Fake {
     pub results: std::collections::HashMap<String, Result<String, String>>,
     pub calls: std::sync::Mutex<Vec<String>>,
+    pub envs: std::sync::Mutex<Vec<Vec<(String, String)>>>,
 }
 
 #[cfg(test)]
@@ -117,14 +136,26 @@ impl Fake {
     pub fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
+
+    /// The env of each call, in order.
+    pub fn envs(&self) -> Vec<Vec<(String, String)>> {
+        self.envs.lock().unwrap().clone()
+    }
 }
 
 #[cfg(test)]
 impl Run for Fake {
-    fn run(&self, program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
+    fn run_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: Option<&Path>,
+        env: &[(String, String)],
+    ) -> Result<String, String> {
         let cwd = cwd.map(|p| p.display().to_string());
         let key = Fake::key(program, args, cwd.as_deref());
         self.calls.lock().unwrap().push(key.clone());
+        self.envs.lock().unwrap().push(env.to_vec());
         self.results
             .get(&key)
             .cloned()
@@ -135,6 +166,27 @@ impl Run for Fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_passes_env() {
+        let out = System::default()
+            .run_env(
+                "sh",
+                &["-c", "printf %s \"$X\""],
+                None,
+                &[("X".into(), "hi".into())],
+            )
+            .unwrap();
+        assert_eq!(out, "hi");
+    }
+
+    #[test]
+    fn fake_records_env() {
+        let f = Fake::default().ok(&Fake::key("p", &[], None), "");
+        f.run_env("p", &[], None, &[("A".into(), "1".into())])
+            .unwrap();
+        assert_eq!(f.envs(), vec![vec![("A".to_string(), "1".to_string())]]);
+    }
 
     #[test]
     fn git_never_prompts() {

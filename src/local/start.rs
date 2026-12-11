@@ -1,11 +1,11 @@
 //! Starting a tmux session for a PR, making its worktree first if needed.
 
 use super::name;
-use super::run::Run;
 use super::scan::{Presence, SessionIndex};
 use super::template::expand;
 use crate::config::LocalConfig;
 use crate::model::PullRequest;
+use crate::run::Run;
 
 /// A session that now exists.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,9 +132,9 @@ pub fn switch(run: &dyn Run, target: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local::run::Fake;
     use crate::local::scan::Presence;
     use crate::model::testutil::pr;
+    use crate::run::Fake;
     use std::path::PathBuf;
 
     const WT: &str = "/r/.claude/worktrees/x";
