@@ -3,5 +3,4 @@
 git_only = true
 # A binary crate has no public API for cargo-semver-checks to guard.
 semver_check = false
-# Only commits that can change the binaries open a release; ci, docs, chore, test and style never do.
 release_commits = "^(feat|fix|perf|refactor)"
