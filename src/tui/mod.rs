@@ -410,27 +410,25 @@ fn event_loop(
 ) -> std::io::Result<()> {
     let mut dirty = true;
     let mut written = None;
-    let mut last_draw = Instant::now();
-    let mut animating = false;
+    let mut next_draw = Instant::now();
     loop {
+        let now = Instant::now();
         app.loading = sched.busy();
-        app.tick(Instant::now());
+        app.tick(now);
         if dirty {
             remember(app, state_file, &mut written);
         }
-        let redraw_every = if animating {
-            view::SCROLL_STEP
-        } else {
-            IDLE_REDRAW
-        };
-        if dirty || last_draw.elapsed() >= redraw_every {
-            terminal.draw(|f| animating = view::render(app, f, Utc::now()))?;
+        if dirty || now >= next_draw {
+            let mut wait = None;
+            terminal.draw(|f| wait = view::render(app, f, Utc::now()))?;
             dirty = false;
-            last_draw = Instant::now();
+            // While scrolling, wake just as the title next moves rather than a
+            // fixed interval after this draw, so no step is shown twice.
+            next_draw = now + wait.unwrap_or(IDLE_REDRAW);
         }
 
         let mut request = None;
-        let until_redraw = redraw_every.saturating_sub(last_draw.elapsed());
+        let until_redraw = next_draw.saturating_duration_since(Instant::now());
         if event::poll(until_redraw.min(Duration::from_millis(100)))? {
             dirty = true;
             match event::read()? {

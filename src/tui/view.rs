@@ -25,8 +25,8 @@ const MIN_HEIGHT: u16 = 6;
 /// How long a selected title sits still before it scrolls, and again after
 /// each restart.
 const SCROLL_DELAY: Duration = Duration::from_millis(1000);
-/// Time per character of scrolling; also the redraw interval while scrolling.
-pub const SCROLL_STEP: Duration = Duration::from_millis(150);
+/// Time per character of scrolling.
+const SCROLL_STEP: Duration = Duration::from_millis(150);
 /// How long `restart` holds the end of the title in view.
 const SCROLL_END_HOLD: Duration = Duration::from_millis(1500);
 const WRAP_GAP: &str = "   ";
@@ -70,24 +70,62 @@ fn truncate(s: &str, width: usize) -> String {
     }
 }
 
+/// Where a title of `len` chars is in its scroll: time since the current
+/// cycle began (restart starts over each cycle; wrap never does). `None` when
+/// it doesn't scroll: it fits, or the mode is off.
+fn scroll_phase(
+    len: usize,
+    width: usize,
+    mode: TitleScroll,
+    elapsed: Duration,
+) -> Option<Duration> {
+    let overflow = len.checked_sub(width).filter(|o| *o > 0)?;
+    match mode {
+        TitleScroll::Off => None,
+        TitleScroll::Wrap => Some(elapsed),
+        TitleScroll::Restart => {
+            let cycle = SCROLL_DELAY
+                + SCROLL_STEP * u32::try_from(overflow).unwrap_or(u32::MAX)
+                + SCROLL_END_HOLD;
+            Some(Duration::from_nanos(
+                u64::try_from(elapsed.as_nanos() % cycle.as_nanos()).unwrap_or(0),
+            ))
+        }
+    }
+}
+
+/// How long until the title next moves, or `None` if it doesn't scroll.
+/// Redrawing then shows each step exactly once. The end hold is a whole number
+/// of steps, so restart's cycles stay on the same grid.
+fn scroll_wait(
+    title: &str,
+    width: usize,
+    mode: TitleScroll,
+    elapsed: Duration,
+) -> Option<Duration> {
+    let t = scroll_phase(title.chars().count(), width, mode, elapsed)?;
+    Some(match t.checked_sub(SCROLL_DELAY) {
+        None => SCROLL_DELAY - t,
+        Some(d) => {
+            let step = SCROLL_STEP.as_nanos();
+            Duration::from_nanos(u64::try_from(step - d.as_nanos() % step).unwrap_or(0))
+        }
+    })
+}
+
 /// The title as it should look `elapsed` after its card was selected.
 fn scroll_title(title: &str, width: usize, mode: TitleScroll, elapsed: Duration) -> String {
     let chars: Vec<char> = title.chars().collect();
-    let Some(overflow) = chars.len().checked_sub(width).filter(|o| *o > 0) else {
-        return title.to_string();
+    let Some(t) = scroll_phase(chars.len(), width, mode, elapsed) else {
+        return truncate(title, width);
     };
+    let overflow = chars.len() - width;
     let steps = |d: Duration| {
         usize::try_from(d.as_millis() / SCROLL_STEP.as_millis()).unwrap_or(usize::MAX)
     };
     match mode {
         TitleScroll::Off => truncate(title, width),
         TitleScroll::Restart => {
-            let cycle = SCROLL_DELAY
-                + SCROLL_STEP * u32::try_from(overflow).unwrap_or(u32::MAX)
-                + SCROLL_END_HOLD;
-            let t = Duration::from_nanos(
-                u64::try_from(elapsed.as_nanos() % cycle.as_nanos()).unwrap_or(0),
-            );
             let offset = t
                 .checked_sub(SCROLL_DELAY)
                 .map_or(0, |d| steps(d).min(overflow));
@@ -97,7 +135,7 @@ fn scroll_title(title: &str, width: usize, mode: TitleScroll, elapsed: Duration)
                 chars[offset..offset + width].iter().collect()
             }
         }
-        TitleScroll::Wrap => match elapsed.checked_sub(SCROLL_DELAY) {
+        TitleScroll::Wrap => match t.checked_sub(SCROLL_DELAY) {
             None => truncate(title, width),
             Some(d) => {
                 let looped: Vec<char> = chars.iter().copied().chain(WRAP_GAP.chars()).collect();
@@ -120,9 +158,9 @@ fn window(app: &App, width: u16) -> (usize, usize) {
     (start, visible)
 }
 
-/// Draws the board. Returns whether the selected card's title is scrolling,
-/// so the caller knows to redraw soon.
-pub fn render(app: &App, frame: &mut Frame, now: DateTime<Utc>) -> bool {
+/// Draws the board. Returns how long until the selected card's title next
+/// moves, if it is scrolling, so the caller knows when to redraw.
+pub fn render(app: &App, frame: &mut Frame, now: DateTime<Utc>) -> Option<Duration> {
     let area = frame.area();
     frame.render_widget(
         Block::new().style(Style::new().bg(BASE_BG).fg(TEXT_FG)),
@@ -132,7 +170,7 @@ pub fn render(app: &App, frame: &mut Frame, now: DateTime<Utc>) -> bool {
         if area.width > 0 && area.height > 0 {
             frame.render_widget(Paragraph::new("terminal too small"), area);
         }
-        return false;
+        return None;
     }
     let [board, status, hint] = Layout::vertical([
         Constraint::Min(0),
@@ -143,11 +181,11 @@ pub fn render(app: &App, frame: &mut Frame, now: DateTime<Utc>) -> bool {
 
     let (start, visible) = window(app, board.width);
     let cols = Layout::horizontal(vec![Constraint::Ratio(1, visible as u32); visible]).split(board);
-    let mut animating = false;
+    let mut wait = None;
     for (slot, rect) in cols.iter().enumerate() {
         let ci = start + slot;
         if ci < app.columns.len() {
-            animating |= render_column(app, ci, *rect, frame, now);
+            wait = wait.or(render_column(app, ci, *rect, frame, now));
         }
     }
 
@@ -166,11 +204,18 @@ pub fn render(app: &App, frame: &mut Frame, now: DateTime<Utc>) -> bool {
         Mode::Help => render_help(app, frame, area),
         Mode::Normal => {}
     }
-    animating
+    wait
 }
 
-/// Returns whether the selected card is in this column and its title is scrolling.
-fn render_column(app: &App, ci: usize, rect: Rect, frame: &mut Frame, now: DateTime<Utc>) -> bool {
+/// Returns how long until the selected card's title next moves, if the card
+/// is in this column and its title is scrolling.
+fn render_column(
+    app: &App,
+    ci: usize,
+    rect: Rect,
+    frame: &mut Frame,
+    now: DateTime<Utc>,
+) -> Option<Duration> {
     let cards = &app.cards[ci];
     let active = ci == app.col;
     let title = format!(
@@ -195,9 +240,9 @@ fn render_column(app: &App, ci: usize, rect: Rect, frame: &mut Frame, now: DateT
 
     let fit = usize::from(body.height / CARD_HEIGHT);
     if fit == 0 {
-        return false;
+        return None;
     }
-    let mut animating = false;
+    let mut wait = None;
     let row = app.rows[ci];
     let offset = if row >= fit { row + 1 - fit } else { 0 };
     for (i, card) in cards.iter().enumerate().skip(offset).take(fit) {
@@ -210,13 +255,13 @@ fn render_column(app: &App, ci: usize, rect: Rect, frame: &mut Frame, now: DateT
         };
         let marker = app.marker(&card.pr);
         let scroll = (active && i == row).then_some((app.title_scroll, app.scroll_elapsed));
-        animating |= render_card(card, marker, scroll, r, frame, now);
+        wait = wait.or(render_card(card, marker, scroll, r, frame, now));
     }
-    animating
+    wait
 }
 
 /// `scroll` is set for the selected card: its title mode and how long it has
-/// been selected. Returns whether its title is scrolling.
+/// been selected. Returns how long until its title next moves, if it scrolls.
 fn render_card(
     card: &Card,
     marker: Option<Marker>,
@@ -224,7 +269,7 @@ fn render_card(
     r: Rect,
     frame: &mut Frame,
     now: DateTime<Utc>,
-) -> bool {
+) -> Option<Duration> {
     let selected = scroll.is_some();
     let color = theme::column_color(card.class.column);
     let block = if selected {
@@ -286,7 +331,7 @@ fn render_card(
     let mut facts: Vec<String> = card.class.reasons.iter().map(ToString::to_string).collect();
     facts.push(age(card.pr.updated_at, now));
     let (mode, elapsed) = scroll.unwrap_or((TitleScroll::Off, Duration::ZERO));
-    let animating = mode != TitleScroll::Off && card.pr.title.chars().count() > inner;
+    let wait = scroll_wait(&card.pr.title, inner, mode, elapsed);
     let lines = vec![
         Line::from(first),
         Line::from(scroll_title(&card.pr.title, inner, mode, elapsed)),
@@ -296,7 +341,7 @@ fn render_card(
         ),
     ];
     frame.render_widget(Paragraph::new(lines).block(block), r);
-    animating
+    wait
 }
 
 fn render_status(
@@ -559,6 +604,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn restart_wait_lands_on_each_step() {
+        let w = |n| scroll_wait(T, 6, TitleScroll::Restart, ms(n));
+        assert_eq!(w(0), Some(ms(1000)));
+        assert_eq!(w(999), Some(ms(1)));
+        assert_eq!(w(1000), Some(ms(150)));
+        assert_eq!(w(1151), Some(ms(149)));
+        assert_eq!(w(3099), Some(ms(1)));
+        assert_eq!(w(3100), Some(ms(1000)));
+        assert_eq!(w(4100), Some(ms(150)));
+    }
+
+    #[test]
+    fn wrap_wait_lands_on_each_step() {
+        let w = |n| scroll_wait(T, 6, TitleScroll::Wrap, ms(n));
+        assert_eq!(w(999), Some(ms(1)));
+        assert_eq!(w(5000), Some(ms(50)));
+    }
+
+    #[test]
+    fn no_wait_when_not_scrolling() {
+        assert_eq!(scroll_wait(T, 6, TitleScroll::Off, ms(1150)), None);
+        for m in MODES {
+            assert_eq!(scroll_wait("abc", 6, m, ms(1150)), None);
+        }
+    }
+
     const LONG_A: &str = "abcdefghijklmnopqrstuvwxyz0123456789";
     const LONG_Z: &str = "ZYXWVUTSRQPONMLKJIHGFEDCBA9876543210";
 
@@ -571,9 +643,9 @@ mod tests {
 
     fn draw_animating(app: &App) -> bool {
         let mut t = Terminal::new(TestBackend::new(140, 20)).unwrap();
-        let mut animating = false;
-        t.draw(|f| animating = render(app, f, now())).unwrap();
-        animating
+        let mut wait = None;
+        t.draw(|f| wait = render(app, f, now())).unwrap();
+        wait.is_some()
     }
 
     #[test]
