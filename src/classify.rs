@@ -24,7 +24,9 @@ use crate::model::{Actor, PullRequest, Review, ReviewState};
 use std::collections::BTreeMap;
 use std::fmt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum Column {
     SelfReview,
     WaitingForBot,

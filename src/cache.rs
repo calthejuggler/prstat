@@ -87,6 +87,12 @@ pub fn store(path: &Path, cfg: &Config, prs: &[PullRequest]) {
 
 /// Writes atomically (temp file, then rename) with owner-only permissions.
 pub fn save(path: &Path, snap: &Snapshot) -> io::Result<()> {
+    write_private_json(path, snap)
+}
+
+/// Writes `value` as JSON atomically (temp file, then rename) with
+/// owner-only permissions.
+pub fn write_private_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let tmp = path.with_extension("json.tmp");
@@ -99,7 +105,7 @@ pub fn save(path: &Path, snap: &Snapshot) -> io::Result<()> {
     }
     let file = opts.open(&tmp)?;
     let mut w = io::BufWriter::new(file);
-    serde_json::to_writer(&mut w, snap)?;
+    serde_json::to_writer(&mut w, value)?;
     io::Write::flush(&mut w)?;
     std::fs::rename(&tmp, path)
 }

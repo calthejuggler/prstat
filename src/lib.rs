@@ -10,5 +10,6 @@ pub mod hooks;
 pub mod list;
 pub mod model;
 pub mod run;
+pub mod state;
 pub mod tmux;
 pub mod tui;
