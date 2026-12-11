@@ -98,18 +98,26 @@ pub fn scan(run: &dyn Run, repos: &BTreeMap<String, PathBuf>) -> SessionIndex {
     let panes = run
         .run("tmux", &["list-panes", "-a", "-F", PANE_FORMAT], None)
         .unwrap_or_default();
-    // Each pane path's (repo, branch), looked up once per path.
-    let mut checkouts: BTreeMap<&str, Option<(String, String)>> = BTreeMap::new();
-    for line in panes.lines() {
-        let [id, session, active, path] = line.splitn(4, '\t').collect::<Vec<_>>()[..] else {
+    let panes: Vec<[&str; 4]> = panes
+        .lines()
+        .filter_map(|line| line.splitn(4, '\t').collect::<Vec<_>>().try_into().ok())
+        .collect();
+    // Each pane path's (repo, branch), looked up once per path, all at once.
+    let paths: BTreeSet<&str> = panes.iter().map(|[.., path]| *path).collect();
+    let checkouts: BTreeMap<&str, Option<(String, String)>> = std::thread::scope(|s| {
+        let jobs: Vec<_> = paths
+            .into_iter()
+            .map(|path| (path, s.spawn(move || checkout(run, path))))
+            .collect();
+        jobs.into_iter()
+            .map(|(path, job)| (path, job.join().ok().flatten()))
+            .collect()
+    });
+    for [id, session, active, path] in panes {
+        idx.sessions.insert(session.to_string());
+        let Some(key) = checkouts.get(path).cloned().flatten() else {
             continue;
         };
-        idx.sessions.insert(session.to_string());
-        let key = checkouts
-            .entry(path)
-            .or_insert_with(|| checkout(run, path))
-            .clone();
-        let Some(key) = key else { continue };
         let is_new = !idx.entries.contains_key(&key);
         if is_new || active == "1" {
             idx.entries.insert(
@@ -121,10 +129,23 @@ pub fn scan(run: &dyn Run, repos: &BTreeMap<String, PathBuf>) -> SessionIndex {
             );
         }
     }
-    for (repo, repo_path) in repos {
-        let Ok(out) = run.run("git", &["worktree", "list", "--porcelain"], Some(repo_path)) else {
-            continue;
-        };
+    let lists: Vec<(&String, Option<String>)> = std::thread::scope(|s| {
+        let jobs: Vec<_> = repos
+            .iter()
+            .map(|(repo, repo_path)| {
+                let list = s.spawn(move || {
+                    run.run("git", &["worktree", "list", "--porcelain"], Some(repo_path))
+                        .ok()
+                });
+                (repo, list)
+            })
+            .collect();
+        jobs.into_iter()
+            .map(|(repo, list)| (repo, list.join().ok().flatten()))
+            .collect()
+    });
+    for (repo, out) in lists {
+        let Some(out) = out else { continue };
         for (branch, path) in parse_worktrees(&out) {
             idx.entries
                 .entry((repo.clone(), branch))
