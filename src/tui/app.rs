@@ -41,6 +41,10 @@ pub struct App {
     pub col: usize,
     /// Selected row in each column.
     pub rows: Vec<usize>,
+    /// The row moving up and down last chose. Moving sideways goes as close
+    /// to it as the next column allows, without changing it, like vim's
+    /// remembered column.
+    want_row: usize,
     pub mode: Mode,
     pub loading: bool,
     pub last_refresh: Option<DateTime<Local>>,
@@ -77,6 +81,7 @@ impl App {
         App {
             cards: vec![Vec::new(); columns.len()],
             rows: vec![0; columns.len()],
+            want_row: 0,
             columns,
             col: 0,
             mode: Mode::Normal,
@@ -146,6 +151,16 @@ impl App {
         let last = self.column_len().saturating_sub(1);
         if let Some(r) = self.rows.get_mut(self.col) {
             *r = row.min(last);
+            self.want_row = *r;
+        }
+    }
+
+    /// Moves to column `col`, on the wanted row or its last card.
+    fn set_col(&mut self, col: usize) {
+        self.col = col.min(self.columns.len().saturating_sub(1));
+        let last = self.column_len().saturating_sub(1);
+        if let Some(r) = self.rows.get_mut(self.col) {
+            *r = self.want_row.min(last);
         }
     }
 
@@ -203,10 +218,8 @@ impl App {
             self.restore = None;
         }
         match key.code {
-            KeyCode::Char('h') | KeyCode::Left => self.col = self.col.saturating_sub(1),
-            KeyCode::Char('l') | KeyCode::Right => {
-                self.col = (self.col + 1).min(self.columns.len().saturating_sub(1));
-            }
+            KeyCode::Char('h') | KeyCode::Left => self.set_col(self.col.saturating_sub(1)),
+            KeyCode::Char('l') | KeyCode::Right => self.set_col(self.col + 1),
             KeyCode::Char('j') | KeyCode::Down => self.set_row(self.row() + 1),
             KeyCode::Char('k') | KeyCode::Up => self.set_row(self.row().saturating_sub(1)),
             KeyCode::Char('g') => self.set_row(0),
@@ -283,6 +296,7 @@ impl App {
                 .enumerate()
                 .find_map(|(ci, col)| col.iter().position(|c| c.pr.url == url).map(|ri| (ci, ri)))
         });
+        let placed = found.is_some() || restore.is_some();
         if let Some((ci, ri)) = found {
             self.col = ci;
             self.rows[ci] = ri;
@@ -299,6 +313,11 @@ impl App {
         }
         for ci in 0..self.cards.len() {
             self.rows[ci] = self.rows[ci].min(self.cards[ci].len().saturating_sub(1));
+        }
+        // The cursor followed its PR, or went back where it was: aim for
+        // that row from here on.
+        if placed {
+            self.want_row = self.row();
         }
     }
 
@@ -430,6 +449,77 @@ mod tests {
         app.on_key(code(KeyCode::Up));
         app.on_key(code(KeyCode::Up));
         assert_eq!(app.rows[0], 0);
+    }
+
+    /// Columns of 3, 1, 0 and 4 cards, the last column empty.
+    fn uneven() -> App {
+        let mut app = App::new(&cfg());
+        let mut cards = Vec::new();
+        for (n, column) in [
+            (1, Column::SelfReview),
+            (2, Column::SelfReview),
+            (3, Column::SelfReview),
+            (4, Column::WaitingForBot),
+            (5, Column::Lfr),
+            (6, Column::Lfr),
+            (7, Column::Lfr),
+            (8, Column::Lfr),
+        ] {
+            cards.push(card(n, "x", column, vec![]));
+        }
+        app.on_loaded(Ok(cards), now());
+        app
+    }
+
+    #[test]
+    fn sideways_moves_keep_the_wanted_row_like_vim() {
+        let mut app = uneven();
+        app.on_key(key('G'));
+        assert_eq!(selected(&app), 3);
+        // Waiting has one card: snap up to it.
+        app.on_key(key('l'));
+        assert_eq!(selected(&app), 4);
+        // Fix comments is empty; the wanted row survives it.
+        app.on_key(key('l'));
+        assert!(app.selected().is_none());
+        // LFR has four: back down to the third.
+        app.on_key(key('l'));
+        assert_eq!(selected(&app), 7);
+        app.on_key(key('h'));
+        app.on_key(key('h'));
+        app.on_key(key('h'));
+        assert_eq!(selected(&app), 3);
+    }
+
+    #[test]
+    fn vertical_moves_set_the_wanted_row() {
+        let mut app = uneven();
+        app.on_key(key('G'));
+        app.on_key(key('l'));
+        // Moving up in a short column lowers the wanted row.
+        app.on_key(key('k'));
+        app.on_key(key('l'));
+        app.on_key(key('l'));
+        assert_eq!(selected(&app), 5);
+        app.on_key(key('G'));
+        app.on_key(key('h'));
+        app.on_key(key('h'));
+        app.on_key(key('h'));
+        assert_eq!(selected(&app), 3);
+    }
+
+    #[test]
+    fn a_refresh_that_moves_the_selected_pr_moves_the_wanted_row() {
+        let mut app = uneven();
+        app.on_key(key('G'));
+        let mut cards: Vec<Card> = app.cards.concat();
+        cards.retain(|c| c.pr.number != 1);
+        app.on_loaded(Ok(cards), now());
+        assert_eq!(app.rows[0], 1);
+        app.on_key(key('l'));
+        app.on_key(key('l'));
+        app.on_key(key('l'));
+        assert_eq!(selected(&app), 6);
     }
 
     #[test]

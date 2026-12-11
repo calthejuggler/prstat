@@ -212,7 +212,7 @@ than the PR's current head.
 
 | Key | Action |
 |-----|--------|
-| `h` `l` / `←` `→` | Move between columns |
+| `h` `l` / `←` `→` | Move between columns, staying as near the row you were on as each column allows |
 | `j` `k` / `↓` `↑` | Move within a column |
 | `g` `G` | Top / bottom of column |
 | `enter` `o` | Open the PR in the browser |
