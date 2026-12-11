@@ -149,6 +149,7 @@ pub mod testutil {
             api_url: crate::config::DEFAULT_API_URL.into(),
             bot: Some(bot()),
             ignore_reviewers: vec!["coderabbitai".into()],
+            local: crate::config::LocalConfig::default(),
         }
     }
 }

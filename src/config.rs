@@ -2,7 +2,9 @@
 //!
 //! The file is only ever read. Under Nix it is a read-only store path.
 
+use crate::local::template;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -37,6 +39,37 @@ pub struct Config {
     pub api_url: String,
     pub bot: Option<BotConfig>,
     pub ignore_reviewers: Vec<String>,
+    pub local: LocalConfig,
+}
+
+/// `[local]`: where repos live and how to start a tmux session for a PR.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalConfig {
+    /// `owner/name` (lowercased) to the main clone's path, `~` expanded.
+    pub repos: BTreeMap<String, PathBuf>,
+    pub command: String,
+    pub worktree_dir: String,
+    pub session_name: String,
+    pub start: Option<String>,
+}
+
+impl Default for LocalConfig {
+    fn default() -> LocalConfig {
+        LocalConfig {
+            repos: BTreeMap::new(),
+            command: "claude".into(),
+            worktree_dir: "{repo_path}/.claude/worktrees/{name}".into(),
+            session_name: "{name}".into(),
+            start: None,
+        }
+    }
+}
+
+impl LocalConfig {
+    /// The main clone of `repo` (`owner/name`, any case), if configured.
+    pub fn repo_path(&self, repo: &str) -> Option<&Path> {
+        self.repos.get(&repo.to_lowercase()).map(PathBuf::as_path)
+    }
 }
 
 impl Default for Config {
@@ -48,6 +81,7 @@ impl Default for Config {
             api_url: DEFAULT_API_URL.to_string(),
             bot: None,
             ignore_reviewers: Vec::new(),
+            local: LocalConfig::default(),
         }
     }
 }
@@ -87,6 +121,69 @@ struct RawConfig {
     api_url: Option<String>,
     bot: Option<RawBot>,
     reviewers: Option<RawReviewers>,
+    local: Option<RawLocal>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLocal {
+    #[serde(default)]
+    repos: BTreeMap<String, String>,
+    command: Option<String>,
+    worktree_dir: Option<String>,
+    session_name: Option<String>,
+    start: Option<String>,
+}
+
+fn expand_home(path: &str, home: Option<&str>) -> PathBuf {
+    match (path.strip_prefix('~'), home) {
+        (Some(rest), Some(h)) if rest.is_empty() || rest.starts_with('/') => {
+            PathBuf::from(format!("{h}{rest}"))
+        }
+        _ => PathBuf::from(path),
+    }
+}
+
+fn parse_local(raw: Option<RawLocal>, home: Option<&str>) -> Result<LocalConfig, String> {
+    let d = LocalConfig::default();
+    let Some(raw) = raw else { return Ok(d) };
+    let mut repos = BTreeMap::new();
+    for (repo, path) in raw.repos {
+        match parse_repo(&repo) {
+            Ok(RepoSpec::Repo { .. }) => {}
+            _ => {
+                return Err(format!(
+                    "[local.repos] key {repo:?} must look like \"owner/name\""
+                ));
+            }
+        }
+        repos.insert(repo.to_lowercase(), expand_home(&path, home));
+    }
+    let local = LocalConfig {
+        repos,
+        command: raw.command.unwrap_or(d.command),
+        worktree_dir: raw.worktree_dir.unwrap_or(d.worktree_dir),
+        session_name: raw.session_name.unwrap_or(d.session_name),
+        start: raw.start,
+    };
+    let no_path: Vec<&str> = template::KEYS
+        .iter()
+        .copied()
+        .filter(|k| *k != "path")
+        .collect();
+    for (key, value, allowed) in [
+        ("command", Some(&local.command), &no_path[..]),
+        ("worktree_dir", Some(&local.worktree_dir), &no_path[..]),
+        ("session_name", Some(&local.session_name), &no_path[..]),
+        ("start", local.start.as_ref(), template::KEYS),
+    ] {
+        let Some(v) = value else { continue };
+        if v.trim().is_empty() {
+            return Err(format!("[local] `{key}` is empty"));
+        }
+        template::check(v, allowed).map_err(|e| format!("[local] `{key}`: {e}"))?;
+    }
+    Ok(local)
 }
 
 #[derive(Deserialize)]
@@ -152,6 +249,12 @@ impl Config {
     /// Parses and checks a config file's contents. The error is a sentence
     /// for the user.
     pub fn from_toml(s: &str) -> Result<Config, String> {
+        let home = std::env::var("HOME").ok().filter(|h| !h.is_empty());
+        Config::from_toml_with_home(s, home.as_deref())
+    }
+
+    /// [`Config::from_toml`] with `~` in paths meaning `home`.
+    pub fn from_toml_with_home(s: &str, home: Option<&str>) -> Result<Config, String> {
         let raw: RawConfig = toml::from_str(s).map_err(|e| e.to_string())?;
         let repos = raw.repos.unwrap_or_default();
         let repos = repos
@@ -198,6 +301,7 @@ impl Config {
         if let Some(url) = &raw.api_url {
             check_api_url(url)?;
         }
+        let local = parse_local(raw.local, home)?;
         let bot = raw.bot.map(|b| BotConfig {
             name: b.name.unwrap_or_else(|| b.login.clone()),
             login: b.login,
@@ -211,6 +315,7 @@ impl Config {
             api_url: raw.api_url.unwrap_or_else(|| DEFAULT_API_URL.to_string()),
             bot,
             ignore_reviewers: raw.reviewers.map(|r| r.ignore).unwrap_or_default(),
+            local,
         })
     }
 
@@ -477,5 +582,52 @@ ignore = ["coderabbitai"]
                 PathBuf::from("/home/u/.config/prstat/config.toml")
             ]
         );
+    }
+
+    #[test]
+    fn local_defaults() {
+        let l = Config::from_toml("").unwrap().local;
+        assert_eq!(l.command, "claude");
+        assert_eq!(l.worktree_dir, "{repo_path}/.claude/worktrees/{name}");
+        assert_eq!(l.session_name, "{name}");
+        assert_eq!(l.start, None);
+        assert!(l.repos.is_empty());
+    }
+
+    #[test]
+    fn local_repos_expand_home() {
+        let c = Config::from_toml_with_home("[local.repos]\n\"Abs/ABS\" = \"~/p/abs\"", Some("/h"))
+            .unwrap();
+        assert_eq!(c.local.repo_path("abs/abs"), Some(Path::new("/h/p/abs")));
+        assert_eq!(c.local.repo_path("other/x"), None);
+    }
+
+    #[test]
+    fn local_unknown_key_rejected() {
+        assert!(Config::from_toml("[local]\ncomand = \"x\"").is_err());
+    }
+
+    #[test]
+    fn empty_command_rejected() {
+        let e = Config::from_toml("[local]\ncommand = \" \"").unwrap_err();
+        assert_eq!(e, "[local] `command` is empty");
+    }
+
+    #[test]
+    fn path_only_in_start() {
+        let e = Config::from_toml("[local]\nworktree_dir = \"{path}\"").unwrap_err();
+        assert!(e.contains("{path}"), "{e}");
+        assert!(Config::from_toml("[local]\nstart = \"x {path}\"").is_ok());
+    }
+
+    #[test]
+    fn unknown_placeholder_rejected() {
+        let e = Config::from_toml("[local]\nsession_name = \"{nmae}\"").unwrap_err();
+        assert!(e.contains("{nmae}"), "{e}");
+    }
+
+    #[test]
+    fn local_repo_key_must_be_owner_name() {
+        assert!(Config::from_toml("[local.repos]\n\"abs\" = \"/p\"").is_err());
     }
 }
