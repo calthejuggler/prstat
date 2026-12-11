@@ -44,7 +44,11 @@ jobs:
         env:
           TAG: ${{ steps.tag.outputs.tag }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "+refs/tags/${TAG}^{commit}:refs/heads/release"
+        # release-plz makes the tag through the API, so the checkout doesn't have it yet.
+        run: |
+          remote="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch "$remote" "refs/tags/${TAG}:refs/tags/${TAG}"
+          git push "$remote" "+$(git rev-parse "${TAG}^{commit}"):refs/heads/release"
 
   # Keeps a release PR open that bumps the version and CHANGELOG.md from conventional commits.
   release-pr:
