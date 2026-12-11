@@ -69,22 +69,22 @@ impl Run for System {
         // Each pipe is drained on its own thread so a full one can't stall the child.
         let stdout = drain(child.stdout.take());
         let stderr = drain(child.stderr.take());
-        let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Ok(None) => {
-                    kill_group(&mut child);
-                    let _ = child.wait();
-                    return Err(format!(
-                        "{program} timed out after {}s",
-                        self.timeout.as_secs_f32()
-                    ));
-                }
-                Err(e) => return Err(format!("{program}: {e}")),
+        // Waited for on its own thread, so a quick command returns at once.
+        let pid = child.id();
+        let (done_tx, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(child.wait());
+        });
+        let status = match done.recv_timeout(self.timeout) {
+            Ok(Ok(status)) => status,
+            Ok(Err(e)) => return Err(format!("{program}: {e}")),
+            Err(_) => {
+                kill_group(pid);
+                let _ = done.recv();
+                return Err(format!(
+                    "{program} timed out after {}s",
+                    self.timeout.as_secs_f32()
+                ));
             }
         };
         // Something it left running in the background may still hold the
@@ -107,22 +107,13 @@ impl Run for System {
 /// How long to keep reading output after the program itself has exited.
 const PIPE_GRACE: Duration = Duration::from_millis(250);
 
-/// Kills the child's whole process group (the child is its leader).
-fn kill_group(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        let group = format!("-{}", child.id());
-        let killed = Command::new("kill")
-            .args(["-KILL", "--", &group])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if killed {
-            return;
-        }
-    }
-    let _ = child.kill();
+/// Kills the process group led by `pid`.
+fn kill_group(pid: u32) {
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// A pipe being read on its own thread, so a full one can't stall the child.
@@ -294,6 +285,20 @@ mod tests {
             .success();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(!alive, "background child {pid} survived the timeout");
+    }
+
+    #[test]
+    fn quick_commands_return_quickly() {
+        let r = System::default();
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            r.run("true", &[], None).unwrap();
+        }
+        assert!(
+            t.elapsed() < Duration::from_millis(250),
+            "{:?}",
+            t.elapsed()
+        );
     }
 
     #[test]
