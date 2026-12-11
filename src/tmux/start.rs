@@ -114,10 +114,14 @@ pub fn start(
     Ok(Started { session, warning })
 }
 
-/// Moves this tmux client to `target` (a pane id or session name).
-pub fn switch(run: &dyn Run, target: &str) -> Result<(), String> {
-    run.run("tmux", &["switch-client", "-t", target], None)
-        .map(drop)
+/// Moves `client` (default: the current one) to `target` (a pane id or session name).
+pub fn switch(run: &dyn Run, client: Option<&str>, target: &str) -> Result<(), String> {
+    let mut args = vec!["switch-client"];
+    if let Some(c) = client {
+        args.extend(["-c", c]);
+    }
+    args.extend(["-t", target]);
+    run.run("tmux", &args, None).map(drop)
 }
 
 #[cfg(test)]
@@ -420,7 +424,12 @@ mod tests {
     #[test]
     fn switch_targets_pane() {
         let f = Fake::default().ok(&Fake::key("tmux", &["switch-client", "-t", "%4"], None), "");
-        switch(&f, "%4").unwrap();
+        switch(&f, None, "%4").unwrap();
+        let f = Fake::default().ok(
+            &Fake::key("tmux", &["switch-client", "-c", "c", "-t", "%4"], None),
+            "",
+        );
+        switch(&f, Some("c"), "%4").unwrap();
         assert_eq!(f.calls().len(), 1);
     }
 }

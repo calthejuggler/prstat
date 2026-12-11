@@ -107,8 +107,8 @@ pub fn in_popup(tmux: Option<&OsStr>, pane: Option<&OsStr>) -> bool {
 pub struct Attached {
     /// One line for prstat's status line.
     pub message: String,
-    /// This tmux client now shows the session.
-    pub switched: bool,
+    /// The tmux client that was switched to the session, if any.
+    pub client: Option<String>,
 }
 
 /// Jumps to the PR's session, starting it (and its worktree) if needed.
@@ -136,18 +136,21 @@ pub fn attach(
         if !in_tmux {
             return Ok(Attached {
                 message: format!("attach with: tmux attach -t ={session}"),
-                switched: false,
+                client: None,
             });
         }
-        switch(run, pane)?;
+        let client = this_client(run);
+        switch(run, client.as_deref(), pane)?;
         return Ok(Attached {
             message: format!("switched to {session}"),
-            switched: true,
+            client,
         });
     }
     let s = start(run, settings, &index, target)?;
+    let mut client = None;
     let mut message = if in_tmux {
-        switch(run, &format!("={}", s.session))?;
+        client = this_client(run);
+        switch(run, client.as_deref(), &format!("={}", s.session))?;
         format!("started {}", s.session)
     } else {
         format!("started {0}; attach with: tmux attach -t ={0}", s.session)
@@ -156,10 +159,16 @@ pub fn attach(
         message.push_str(" · ");
         message.push_str(w);
     }
-    Ok(Attached {
-        message,
-        switched: in_tmux,
-    })
+    Ok(Attached { message, client })
+}
+
+/// The tmux client this runs under, named before switching so that later
+/// commands (closing its popup) still reach it after it changes session.
+fn this_client(run: &dyn Run) -> Option<String> {
+    run.run("tmux", &["display-message", "-p", "#{client_name}"], None)
+        .ok()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
 }
 
 #[cfg(test)]
@@ -282,17 +291,34 @@ mod tests {
             )
     }
 
+    const CLIENT: &str = "tmux display-message -p #{client_name}@-";
+
     #[test]
-    fn attach_live_switches() {
-        let f = live_fake().ok(&Fake::key("tmux", &["switch-client", "-t", "%1"], None), "");
+    fn attach_live_switches_this_client() {
+        let f = live_fake().ok(CLIENT, "/dev/pts/3\n").ok(
+            &Fake::key(
+                "tmux",
+                &["switch-client", "-c", "/dev/pts/3", "-t", "%1"],
+                None,
+            ),
+            "",
+        );
         let o = attach(&f, &Settings::default(), &target(), true).unwrap();
         assert_eq!(
             o,
             Attached {
                 message: "switched to s".into(),
-                switched: true
+                client: Some("/dev/pts/3".into()),
             }
         );
+    }
+
+    #[test]
+    fn attach_without_a_client_name_still_switches() {
+        let f = live_fake().ok(&Fake::key("tmux", &["switch-client", "-t", "%1"], None), "");
+        let o = attach(&f, &Settings::default(), &target(), true).unwrap();
+        assert_eq!(o.message, "switched to s");
+        assert_eq!(o.client, None);
     }
 
     #[test]
@@ -300,7 +326,7 @@ mod tests {
         let f = live_fake();
         let o = attach(&f, &Settings::default(), &target(), false).unwrap();
         assert_eq!(o.message, "attach with: tmux attach -t =s");
-        assert!(!o.switched);
+        assert_eq!(o.client, None);
         assert!(!f.calls().iter().any(|c| c.contains("switch-client")));
     }
 
@@ -331,10 +357,14 @@ mod tests {
                 ),
                 "",
             )
-            .ok(&Fake::key("tmux", &["switch-client", "-t", "=x"], None), "");
+            .ok(CLIENT, "c1\n")
+            .ok(
+                &Fake::key("tmux", &["switch-client", "-c", "c1", "-t", "=x"], None),
+                "",
+            );
         let o = attach(&f, &Settings::default(), &target(), true).unwrap();
         assert_eq!(o.message, "started x");
-        assert!(o.switched);
+        assert_eq!(o.client.as_deref(), Some("c1"));
     }
 
     #[test]

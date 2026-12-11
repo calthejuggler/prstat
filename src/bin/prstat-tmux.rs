@@ -90,8 +90,11 @@ fn run(command: Command, sys: &dyn Run) -> Result<(), String> {
             writeln!(out, "{}", done.message).map_err(|e| e.to_string())?;
             out.flush().map_err(|e| e.to_string())?;
             let pane = std::env::var_os("TMUX_PANE");
-            if done.switched && in_popup(tmux.as_deref(), pane.as_deref()) {
-                sys.run("tmux", &["display-popup", "-C"], None)?;
+            // The switch worked; a popup that won't close is not worth an error.
+            if let Some(client) = &done.client
+                && in_popup(tmux.as_deref(), pane.as_deref())
+            {
+                let _ = sys.run("tmux", &["display-popup", "-C", "-c", client], None);
             }
         }
     }
