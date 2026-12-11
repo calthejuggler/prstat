@@ -5,6 +5,7 @@ use crate::config::Config;
 use crate::hooks::{Marker, Markers};
 use crate::list::{Card, visible_columns};
 use crate::model::PullRequest;
+use crate::state::Cursor;
 use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::BTreeSet;
@@ -59,6 +60,8 @@ pub struct App {
     pub starting: BTreeSet<String>,
     /// Card markers from the status hook.
     pub markers: Markers,
+    /// Where the cursor was last time, until cards arrive to put it back on.
+    restore: Option<Cursor>,
 }
 
 impl App {
@@ -82,7 +85,28 @@ impl App {
             paused_until: None,
             starting: BTreeSet::new(),
             markers: Markers::default(),
+            restore: None,
         }
+    }
+
+    /// Puts the cursor back where `saved` says once cards arrive. A key
+    /// press first cancels it.
+    pub fn restore(&mut self, saved: Cursor) {
+        self.restore = Some(saved);
+    }
+
+    /// The cursor to remember: `None` while a restore is still pending, so it
+    /// isn't overwritten before it has had its chance, or with nothing selected.
+    pub fn cursor(&self) -> Option<Cursor> {
+        if self.restore.is_some() {
+            return None;
+        }
+        let card = self.selected()?;
+        Some(Cursor {
+            url: card.pr.url.clone(),
+            column: self.columns[self.col],
+            row: self.row(),
+        })
     }
 
     pub fn selected(&self) -> Option<&Card> {
@@ -113,6 +137,7 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
+        self.restore = None;
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Action::Quit;
         }
@@ -196,6 +221,13 @@ impl App {
                 return;
             }
         };
+        self.place(cards, now, false);
+    }
+
+    /// Shows `cards`, keeping the cursor on the same PR, or on the restored
+    /// one while a restore is pending. A restore whose PR isn't there yet is
+    /// kept for the first fetch when `from_cache`.
+    fn place(&mut self, cards: Vec<Card>, now: DateTime<Local>, from_cache: bool) {
         self.error = None;
         self.cached = false;
         self.last_refresh = Some(now);
@@ -207,6 +239,8 @@ impl App {
             }
         }
         self.cards = grouped;
+        let restore = self.restore.take();
+        let previous = restore.as_ref().map(|r| r.url.clone()).or(previous);
         let found = previous.and_then(|url| {
             self.cards
                 .iter()
@@ -216,6 +250,16 @@ impl App {
         if let Some((ci, ri)) = found {
             self.col = ci;
             self.rows[ci] = ri;
+        } else if let Some(saved) = restore {
+            self.col = self
+                .columns
+                .iter()
+                .position(|c| *c == saved.column)
+                .unwrap_or(0);
+            self.rows[self.col] = saved.row;
+            if from_cache {
+                self.restore = Some(saved);
+            }
         }
         for ci in 0..self.cards.len() {
             self.rows[ci] = self.rows[ci].min(self.cards[ci].len().saturating_sub(1));
@@ -224,7 +268,7 @@ impl App {
 
     /// Shows PRs from the on-disk cache while the first refresh is still running.
     pub fn on_cached(&mut self, cards: Vec<Card>, fetched_at: DateTime<Local>) {
-        self.on_loaded(Ok(cards), fetched_at);
+        self.place(cards, fetched_at, true);
         self.loading = true;
         self.cached = true;
     }
@@ -502,6 +546,112 @@ mod tests {
         );
         assert_eq!(app.columns[app.col], Column::Lfr);
         assert_eq!(selected(&app), 2);
+    }
+
+    fn saved(number: u64, column: Column, row: usize) -> Cursor {
+        Cursor {
+            url: format!("https://github.com/o/r/pull/{number}"),
+            column,
+            row,
+        }
+    }
+
+    #[test]
+    fn restore_selects_saved_url() {
+        let mut app = App::new(&cfg());
+        app.restore(saved(4, Column::FixComments, 0));
+        app.on_cached(
+            vec![
+                card(1, "One", Column::SelfReview, vec![]),
+                card(3, "Three", Column::FixComments, vec![]),
+                card(4, "Four", Column::FixComments, vec![]),
+            ],
+            now(),
+        );
+        assert_eq!(selected(&app), 4);
+        assert_eq!(app.cursor(), Some(saved(4, Column::FixComments, 1)));
+    }
+
+    #[test]
+    fn restore_falls_back_to_column_and_row() {
+        let mut app = App::new(&cfg());
+        app.restore(saved(9, Column::Lfr, 5));
+        app.on_loaded(
+            Ok(vec![
+                card(1, "One", Column::SelfReview, vec![]),
+                card(2, "Two", Column::Lfr, vec![]),
+                card(3, "Three", Column::Lfr, vec![]),
+            ]),
+            now(),
+        );
+        assert_eq!(app.columns[app.col], Column::Lfr);
+        assert_eq!(selected(&app), 3);
+    }
+
+    #[test]
+    fn restore_with_hidden_column_uses_first() {
+        let mut c = cfg();
+        c.bot = None;
+        let mut app = App::new(&c);
+        app.restore(saved(9, Column::WaitingForBot, 1));
+        app.on_loaded(
+            Ok(vec![
+                card(1, "One", Column::SelfReview, vec![]),
+                card(2, "Two", Column::SelfReview, vec![]),
+                card(3, "Three", Column::SelfReview, vec![]),
+            ]),
+            now(),
+        );
+        assert_eq!(app.col, 0);
+        assert_eq!(selected(&app), 2);
+    }
+
+    #[test]
+    fn restore_waits_for_fetch_when_not_cached() {
+        let mut app = App::new(&cfg());
+        app.restore(saved(4, Column::Lfr, 0));
+        app.on_cached(vec![card(1, "One", Column::SelfReview, vec![])], now());
+        app.on_loaded(
+            Ok(vec![
+                card(1, "One", Column::SelfReview, vec![]),
+                card(4, "Four", Column::Lfr, vec![]),
+            ]),
+            now(),
+        );
+        assert_eq!(selected(&app), 4);
+    }
+
+    #[test]
+    fn key_cancels_restore() {
+        let mut app = App::new(&cfg());
+        app.restore(saved(4, Column::Lfr, 0));
+        app.on_cached(
+            vec![
+                card(3, "Three", Column::Lfr, vec![]),
+                card(5, "Five", Column::Lfr, vec![]),
+            ],
+            now(),
+        );
+        assert_eq!(selected(&app), 3);
+        app.on_key(key('j'));
+        app.on_loaded(
+            Ok(vec![
+                card(3, "Three", Column::Lfr, vec![]),
+                card(4, "Four", Column::Lfr, vec![]),
+                card(5, "Five", Column::Lfr, vec![]),
+            ]),
+            now(),
+        );
+        assert_eq!(selected(&app), 5);
+    }
+
+    #[test]
+    fn no_cursor_while_restore_pending_or_empty() {
+        let mut app = App::new(&cfg());
+        assert_eq!(app.cursor(), None);
+        app.restore(saved(4, Column::Lfr, 0));
+        app.on_cached(vec![card(1, "One", Column::SelfReview, vec![])], now());
+        assert_eq!(app.cursor(), None);
     }
 
     #[test]
