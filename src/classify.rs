@@ -4,9 +4,9 @@
 //!
 //! 1. Self-review: a draft, or a bot is configured but hasn't been requested,
 //!    hasn't reviewed and hasn't posted a status comment.
-//! 2. Fix comments: an open thread from the bot or a human, an unanswered bot
-//!    question, or a human whose verdict is "changes requested" and who
-//!    hasn't been re-requested.
+//! 2. Fix comments: an open thread from a human, or from the bot when it
+//!    isn't busy (see rule 3); an unanswered bot question; or a human whose
+//!    verdict is "changes requested" and who hasn't been re-requested.
 //! 3. Waiting for bot: the bot is requested, or its status comment is missing
 //!    or doesn't say the review was submitted.
 //! 4. Self-review: the bot's latest verdict was dismissed (say, on push), so
@@ -172,6 +172,17 @@ pub fn classify(pr: &PullRequest, cfg: &Config) -> Classification {
     };
 
     // Facts.
+    let open_questions = bot_cfg.map_or(0, |b| bot::open_questions(pr, b));
+    let status = bot_cfg.and_then(|b| bot::status(pr, b));
+    let bot_requested = bot_cfg.is_some_and(|b| requested(&b.login));
+    // Without a status marker there is no status comment to read, so the bot
+    // counts as busy only while it is a requested reviewer.
+    let has_status_marker = bot_cfg.is_some_and(|b| b.status_marker.is_some());
+    let bot_busy = bot_cfg.is_some()
+        && (bot_requested || (has_status_marker && status.as_ref().is_none_or(|s| !s.submitted)));
+    // The bot never resolves its own threads; the author does, often only
+    // after the bot's next review. While that review runs, the bot's threads
+    // are waiting on the bot, not on the author.
     let open_threads = pr
         .threads
         .iter()
@@ -179,11 +190,9 @@ pub fn classify(pr: &PullRequest, cfg: &Config) -> Classification {
         .filter(|t| {
             t.author
                 .as_ref()
-                .is_none_or(|a| is_bot(&a.login) || is_human(a))
+                .is_none_or(|a| (is_bot(&a.login) && !bot_busy) || is_human(a))
         })
         .count();
-    let open_questions = bot_cfg.map_or(0, |b| bot::open_questions(pr, b));
-    let status = bot_cfg.and_then(|b| bot::status(pr, b));
     let human = verdicts(
         pr.reviews
             .iter()
@@ -207,7 +216,6 @@ pub fn classify(pr: &PullRequest, cfg: &Config) -> Classification {
         .map(|(k, _)| k.clone())
         .collect();
     let human_approved = !approvers.is_empty() && human.values().all(|v| *v == Verdict::Approved);
-    let bot_requested = bot_cfg.is_some_and(|b| requested(&b.login));
     let bot_dismissed = pr
         .reviews
         .iter()
@@ -226,11 +234,6 @@ pub fn classify(pr: &PullRequest, cfg: &Config) -> Classification {
             .reviews
             .iter()
             .any(|r| r.author.as_ref().is_some_and(|a| is_bot(&a.login)));
-    // Without a status marker there is no status comment to read, so the bot
-    // counts as busy only while it is a requested reviewer.
-    let has_status_marker = bot_cfg.is_some_and(|b| b.status_marker.is_some());
-    let bot_busy = bot_cfg.is_some()
-        && (bot_requested || (has_status_marker && status.as_ref().is_none_or(|s| !s.submitted)));
     let stale_review = status
         .as_ref()
         .and_then(|s| s.head.as_deref())
@@ -447,10 +450,49 @@ mod tests {
     }
 
     #[test]
-    fn open_thread_beats_waiting() {
+    fn bot_threads_wait_while_bot_reviews() {
+        // Like #6181: the fix is pushed and the bot is re-reviewing, but its
+        // thread stays open until the author resolves it.
+        let mut p = pr();
+        p.reviews.push(review(BOT, ChangesRequested, 1));
+        p.comments.push(comment(BOT, REVIEWING, 1, 0));
+        p.threads.push(thread(Some(BOT), false));
+        let c = classify(&p, &cfg());
+        assert_eq!(c.column, Column::WaitingForBot);
+        assert!(
+            !c.reasons
+                .iter()
+                .any(|r| matches!(r, Reason::OpenThreads(_)))
+        );
+    }
+
+    #[test]
+    fn bot_threads_wait_while_bot_requested() {
+        let mut p = pr();
+        p.reviews.push(review(BOT, ChangesRequested, 1));
+        submitted(&mut p);
+        p.requested_reviewers.push(BOT.into());
+        p.threads.push(thread(Some(BOT), false));
+        assert_eq!(col(&p), Column::WaitingForBot);
+    }
+
+    #[test]
+    fn human_thread_beats_waiting() {
         let mut p = pr();
         p.comments.push(comment(BOT, REVIEWING, 1, 0));
         p.threads.push(thread(Some(BOT), false));
+        p.threads.push(thread(Some("sam"), false));
+        let c = classify(&p, &cfg());
+        assert_eq!(c.column, Column::FixComments);
+        assert!(c.reasons.contains(&Reason::OpenThreads(1)));
+    }
+
+    #[test]
+    fn ghost_thread_beats_waiting() {
+        // A deleted account could have been anyone, so it still counts.
+        let mut p = pr();
+        p.comments.push(comment(BOT, REVIEWING, 1, 0));
+        p.threads.push(thread(None, false));
         assert_eq!(col(&p), Column::FixComments);
     }
 
