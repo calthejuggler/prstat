@@ -3,7 +3,8 @@
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::thread::JoinHandle;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub trait Run: Send + Sync {
@@ -61,6 +62,9 @@ impl Run for System {
             cmd.current_dir(dir);
         }
         cmd.envs(env.iter().map(|(k, v)| (k, v)));
+        // Its own process group, so a timeout can stop everything it started.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let mut child = cmd.spawn().map_err(|e| format!("{program}: {e}"))?;
         // Each pipe is drained on its own thread so a full one can't stall the child.
         let stdout = drain(child.stdout.take());
@@ -73,7 +77,7 @@ impl Run for System {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Ok(None) => {
-                    let _ = child.kill();
+                    kill_group(&mut child);
                     let _ = child.wait();
                     return Err(format!(
                         "{program} timed out after {}s",
@@ -83,8 +87,11 @@ impl Run for System {
                 Err(e) => return Err(format!("{program}: {e}")),
             }
         };
-        let out = stdout.join().unwrap_or_default();
-        let err = stderr.join().unwrap_or_default();
+        // Something it left running in the background may still hold the
+        // pipes open; take what's there rather than waiting for it to exit.
+        let grace = Instant::now() + PIPE_GRACE;
+        let out = stdout.take(grace);
+        let err = stderr.take(grace);
         if status.success() {
             Ok(out)
         } else {
@@ -97,14 +104,64 @@ impl Run for System {
     }
 }
 
-fn drain(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<String> {
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = pipe {
-            let _ = p.read_to_end(&mut buf);
+/// How long to keep reading output after the program itself has exited.
+const PIPE_GRACE: Duration = Duration::from_millis(250);
+
+/// Kills the child's whole process group (the child is its leader).
+fn kill_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let group = format!("-{}", child.id());
+        let killed = Command::new("kill")
+            .args(["-KILL", "--", &group])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if killed {
+            return;
         }
+    }
+    let _ = child.kill();
+}
+
+/// A pipe being read on its own thread, so a full one can't stall the child.
+struct Drain {
+    buf: Arc<Mutex<Vec<u8>>>,
+    done: Receiver<()>,
+}
+
+impl Drain {
+    /// What has been read, once the pipe closes or at `deadline`.
+    fn take(self, deadline: Instant) -> String {
+        let _ = self
+            .done
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        let buf = self.buf.lock().map(|b| b.clone()).unwrap_or_default();
         String::from_utf8_lossy(&buf).into_owned()
-    })
+    }
+}
+
+fn drain(pipe: Option<impl Read + Send + 'static>) -> Drain {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let (tx, done) = mpsc::channel();
+    let shared = Arc::clone(&buf);
+    std::thread::spawn(move || {
+        if let Some(mut p) = pipe {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match p.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => match shared.lock() {
+                        Ok(mut b) => b.extend_from_slice(&chunk[..n]),
+                        Err(_) => break,
+                    },
+                }
+            }
+        }
+        let _ = tx.send(());
+    });
+    Drain { buf, done }
 }
 
 /// Canned results keyed by `"program arg1 arg2@cwd"` (`@-` without a cwd).
@@ -205,6 +262,38 @@ mod tests {
         let e = r.run("sleep", &["5"], None).unwrap_err();
         assert!(e.contains("timed out"), "{e}");
         assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn background_child_holding_stdout_does_not_block() {
+        let t = std::time::Instant::now();
+        let out = System::default()
+            .run("sh", &["-c", "echo hi; sleep 5 &"], None)
+            .unwrap();
+        assert_eq!(out, "hi\n");
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn timeout_kills_the_whole_process_group() {
+        let dir = std::env::temp_dir().join(format!("prstat-run-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("pid");
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pidfile.display());
+        let r = System {
+            timeout: Duration::from_millis(300),
+        };
+        assert!(r.run("sh", &["-c", &script], None).is_err());
+        let pid = std::fs::read_to_string(&pidfile).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!alive, "background child {pid} survived the timeout");
     }
 
     #[test]
