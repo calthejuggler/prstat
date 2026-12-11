@@ -9,7 +9,7 @@ use crate::state::Cursor;
 use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
@@ -65,6 +65,8 @@ pub struct App {
     pub title_scroll: TitleScroll,
     /// How long the selected card has been selected, for scrolling its title.
     pub scroll_elapsed: Duration,
+    /// The selected PR's URL and when it became selected.
+    selection: Option<(String, Instant)>,
     /// Where the cursor was last time, until cards arrive to put it back on.
     restore: Option<Cursor>,
 }
@@ -92,8 +94,24 @@ impl App {
             markers: Markers::default(),
             title_scroll: cfg.title_scroll,
             scroll_elapsed: Duration::ZERO,
+            selection: None,
             restore: None,
         }
+    }
+
+    /// Updates `scroll_elapsed`, starting the clock over whenever a different
+    /// PR is selected, however the selection got there.
+    pub fn tick(&mut self, now: Instant) {
+        let id = self.selected().map(|c| c.pr.url.clone());
+        if self.selection.as_ref().map(|(i, _)| i) != id.as_ref() {
+            self.selection = id.map(|i| (i, now));
+        }
+        self.scroll_elapsed = self
+            .selection
+            .as_ref()
+            .map_or(Duration::ZERO, |(_, since)| {
+                now.saturating_duration_since(*since)
+            });
     }
 
     /// Puts the cursor back where `saved` says once cards arrive. Moving the
@@ -794,5 +812,66 @@ mod tests {
             app.on_key(code(KeyCode::Enter)),
             Action::MakeReady(_)
         ));
+    }
+    fn secs(n: u64) -> std::time::Duration {
+        std::time::Duration::from_secs(n)
+    }
+
+    #[test]
+    fn tick_measures_time_since_selection() {
+        let mut app = loaded();
+        let t0 = std::time::Instant::now();
+        app.tick(t0);
+        app.tick(t0 + secs(2));
+        assert_eq!(app.scroll_elapsed, secs(2));
+    }
+
+    #[test]
+    fn tick_resets_when_selection_moves() {
+        let mut app = loaded();
+        let t0 = std::time::Instant::now();
+        app.tick(t0);
+        app.on_key(key('j'));
+        app.tick(t0 + secs(3));
+        assert_eq!(app.scroll_elapsed, secs(0));
+        app.tick(t0 + secs(4));
+        assert_eq!(app.scroll_elapsed, secs(1));
+    }
+
+    #[test]
+    fn tick_keeps_time_when_same_pr_after_reload() {
+        let mut app = loaded();
+        let t0 = std::time::Instant::now();
+        app.tick(t0);
+        app.on_loaded(
+            Ok(vec![
+                card(1, "One", Column::SelfReview, vec![]),
+                card(2, "Two", Column::SelfReview, vec![]),
+            ]),
+            now(),
+        );
+        app.tick(t0 + secs(2));
+        assert_eq!(selected(&app), 1);
+        assert_eq!(app.scroll_elapsed, secs(2));
+    }
+
+    #[test]
+    fn tick_resets_when_reload_drops_selected_pr() {
+        let mut app = loaded();
+        let t0 = std::time::Instant::now();
+        app.tick(t0);
+        app.on_loaded(Ok(vec![card(2, "Two", Column::SelfReview, vec![])]), now());
+        app.tick(t0 + secs(2));
+        assert_eq!(selected(&app), 2);
+        assert_eq!(app.scroll_elapsed, secs(0));
+    }
+
+    #[test]
+    fn tick_with_nothing_selected_is_zero() {
+        let mut app = App::new(&cfg());
+        let t0 = std::time::Instant::now();
+        app.tick(t0);
+        app.tick(t0 + secs(5));
+        assert_eq!(app.scroll_elapsed, secs(0));
     }
 }

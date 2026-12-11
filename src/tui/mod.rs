@@ -411,21 +411,27 @@ fn event_loop(
     let mut dirty = true;
     let mut written = None;
     let mut last_draw = Instant::now();
+    let mut animating = false;
     loop {
         app.loading = sched.busy();
+        app.tick(Instant::now());
         if dirty {
             remember(app, state_file, &mut written);
         }
-        if dirty || last_draw.elapsed() >= IDLE_REDRAW {
-            terminal.draw(|f| {
-                view::render(app, f, Utc::now());
-            })?;
+        let redraw_every = if animating {
+            view::SCROLL_STEP
+        } else {
+            IDLE_REDRAW
+        };
+        if dirty || last_draw.elapsed() >= redraw_every {
+            terminal.draw(|f| animating = view::render(app, f, Utc::now()))?;
             dirty = false;
             last_draw = Instant::now();
         }
 
         let mut request = None;
-        if event::poll(Duration::from_millis(100))? {
+        let until_redraw = redraw_every.saturating_sub(last_draw.elapsed());
+        if event::poll(until_redraw.min(Duration::from_millis(100)))? {
             dirty = true;
             match event::read()? {
                 TermEvent::Key(key) if key.kind == KeyEventKind::Press => match app.on_key(key) {
