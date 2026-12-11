@@ -6,9 +6,9 @@ on:
   pull_request:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  # Let every push to main finish, so each commit Nix configs might lock is in the cache.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # One group per commit on main: a shared group drops queued runs, leaving commits out of the cache.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
 
 jobs:
   build:
