@@ -89,8 +89,8 @@ impl App {
         }
     }
 
-    /// Puts the cursor back where `saved` says once cards arrive. A key
-    /// press first cancels it.
+    /// Puts the cursor back where `saved` says once cards arrive. Moving the
+    /// cursor first cancels it.
     pub fn restore(&mut self, saved: Cursor) {
         self.restore = Some(saved);
     }
@@ -137,7 +137,6 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
-        self.restore = None;
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Action::Quit;
         }
@@ -166,6 +165,18 @@ impl App {
     }
 
     fn normal_key(&mut self, key: KeyEvent) -> Action {
+        // Moving means the saved cursor no longer matters; `?` or a key
+        // that only dismisses a message shouldn't lose it.
+        if matches!(
+            key.code,
+            KeyCode::Char('h' | 'j' | 'k' | 'l' | 'g' | 'G')
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Up
+                | KeyCode::Down
+        ) {
+            self.restore = None;
+        }
         match key.code {
             KeyCode::Char('h') | KeyCode::Left => self.col = self.col.saturating_sub(1),
             KeyCode::Char('l') | KeyCode::Right => {
@@ -643,6 +654,22 @@ mod tests {
             now(),
         );
         assert_eq!(selected(&app), 5);
+    }
+
+    #[test]
+    fn only_moving_cancels_restore() {
+        let mut app = App::new(&cfg());
+        app.restore(saved(4, Column::Lfr, 0));
+        app.on_key(key('?'));
+        app.on_key(key('x'));
+        app.on_loaded(
+            Ok(vec![
+                card(1, "One", Column::SelfReview, vec![]),
+                card(4, "Four", Column::Lfr, vec![]),
+            ]),
+            now(),
+        );
+        assert_eq!(selected(&app), 4);
     }
 
     #[test]
