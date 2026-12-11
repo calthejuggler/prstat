@@ -153,7 +153,7 @@ fn render_column(app: &App, ci: usize, rect: Rect, frame: &mut Frame, now: DateT
             width: body.width,
             height: CARD_HEIGHT,
         };
-        let presence = app.sessions.get(&card.pr.repo, &card.pr.head_ref);
+        let presence = app.sessions.for_pr(&card.pr);
         render_card(card, presence, active && i == row, r, frame, now);
     }
 }

@@ -244,11 +244,16 @@ session_name = "{name}"                               # the tmux session name
 ```
 
 Placeholders: `{repo}` (`owner/name`), `{repo_path}`, `{branch}`, `{number}`,
-`{name}`, and `{path}` (the worktree path; only in `start`, where every value
-is shell-quoted). `{name}` is an existing worktree's directory name, or else
-the last part of the branch (`feat/x/add-login` gives `add-login`) with `.`,
-`:` and spaces turned into `-`, plus `-<number>` if another worktree or
-session already has that name.
+`{name}`, and `{path}` (the worktree path; only in `start`). In `command` and
+`start` every value is shell-quoted. `~` at the start of `worktree_dir` means
+your home directory. `{name}` is an existing worktree's directory name, or
+else the last part of the branch (`feat/x/add-login` gives `add-login`) with
+`.`, `:`, `#`, `/` and spaces turned into `-`; either way `-<number>` is added
+if another worktree or session already has that name.
+
+git runs without prompting: a fetch that needs a password or an unknown ssh
+host key fails with git's message instead of asking, and any git or tmux
+command still running after 60 seconds is stopped.
 
 ## Cache
 

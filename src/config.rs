@@ -162,7 +162,9 @@ fn parse_local(raw: Option<RawLocal>, home: Option<&str>) -> Result<LocalConfig,
     let local = LocalConfig {
         repos,
         command: raw.command.unwrap_or(d.command),
-        worktree_dir: raw.worktree_dir.unwrap_or(d.worktree_dir),
+        worktree_dir: raw.worktree_dir.map_or(d.worktree_dir, |w| {
+            expand_home(&w, home).to_string_lossy().into_owned()
+        }),
         session_name: raw.session_name.unwrap_or(d.session_name),
         start: raw.start,
     };
@@ -600,6 +602,13 @@ ignore = ["coderabbitai"]
             .unwrap();
         assert_eq!(c.local.repo_path("abs/abs"), Some(Path::new("/h/p/abs")));
         assert_eq!(c.local.repo_path("other/x"), None);
+    }
+
+    #[test]
+    fn worktree_dir_expands_home() {
+        let c = Config::from_toml_with_home("[local]\nworktree_dir = \"~/wt/{name}\"", Some("/h"))
+            .unwrap();
+        assert_eq!(c.local.worktree_dir, "/h/wt/{name}");
     }
 
     #[test]

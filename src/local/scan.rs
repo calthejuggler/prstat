@@ -27,6 +27,15 @@ impl SessionIndex {
         self.entries.get(&(repo.to_lowercase(), branch.to_string()))
     }
 
+    /// The PR's presence. None for a fork PR: its branch name says nothing
+    /// about local branches of the same name (often `main`).
+    pub fn for_pr(&self, pr: &crate::model::PullRequest) -> Option<&Presence> {
+        if pr.is_cross_repository {
+            return None;
+        }
+        self.get(&pr.repo, &pr.head_ref)
+    }
+
     /// Every tmux session name seen.
     pub fn session_names(&self) -> &BTreeSet<String> {
         &self.sessions
@@ -170,6 +179,16 @@ mod tests {
             target: target.into(),
             session: session.into(),
         }
+    }
+
+    #[test]
+    fn fork_prs_have_no_presence() {
+        let mut idx = SessionIndex::default();
+        idx.insert("o/r", "feat/x", live("%1", "x"));
+        let mut p = crate::model::testutil::pr();
+        assert_eq!(idx.for_pr(&p), Some(&live("%1", "x")));
+        p.is_cross_repository = true;
+        assert_eq!(idx.for_pr(&p), None);
     }
 
     #[test]

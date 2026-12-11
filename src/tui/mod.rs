@@ -309,7 +309,13 @@ pub fn run(cfg: Config, client: Client) -> std::io::Result<()> {
     let local = cfg.local.clone();
     let session_ev_tx = ev_tx_for_sessions;
     std::thread::spawn(move || {
-        session_worker(&System, &local, in_tmux, &session_rx, &session_ev_tx);
+        session_worker(
+            &System::default(),
+            &local,
+            in_tmux,
+            &session_rx,
+            &session_ev_tx,
+        );
     });
 
     let mut terminal = ratatui::init();
@@ -341,9 +347,9 @@ struct Sessions {
 
 /// `a`: jump to the PR's live session, or ask the session thread to start one.
 fn attach(app: &mut App, pr: Box<PullRequest>, sessions: &Sessions) {
-    match app.sessions.get(&pr.repo, &pr.head_ref) {
+    match app.sessions.for_pr(&pr) {
         Some(Presence::Live { target, .. }) if sessions.in_tmux => {
-            if let Err(e) = switch(&System, target) {
+            if let Err(e) = switch(&System::default(), target) {
                 app.action_error = Some(e);
             }
         }

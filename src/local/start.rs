@@ -68,8 +68,9 @@ pub fn start(
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned());
     let name = name::choose(branch, pr.number, existing_dir.as_deref(), |n| {
+        let dir = std::path::PathBuf::from(expand_with(&local.worktree_dir, n, None, false));
         index.session_names().contains(&session_for(n))
-            || std::path::Path::new(&expand_with(&local.worktree_dir, n, None, false)).exists()
+            || (dir.exists() && existing.as_ref() != Some(&dir))
     });
     let path = existing.as_ref().map_or_else(
         || expand_with(&local.worktree_dir, &name, None, false),
@@ -103,6 +104,9 @@ pub fn start(
             git(&["worktree", "add", "--track", "-b", branch, &path, &remote])?;
         }
     }
+    // tmux reads -c as a format, where `##` is a literal `#`. The command is
+    // run by a shell as is, so its values are shell-quoted.
+    let command = expand_with(&local.command, &name, None, true);
     run.run(
         "tmux",
         &[
@@ -111,8 +115,8 @@ pub fn start(
             "-s",
             &session,
             "-c",
-            &path,
-            &local.command,
+            &path.replace('#', "##"),
+            &command,
         ],
         None,
     )?;
@@ -356,6 +360,78 @@ mod tests {
         );
         let e = start(&f, &local(), &SessionIndex::default(), &pr()).unwrap_err();
         assert!(e.contains("already checked out at '/elsewhere'"), "{e}");
+    }
+
+    #[test]
+    fn hash_in_existing_worktree_path_is_escaped_for_tmux() {
+        let mut idx = SessionIndex::default();
+        idx.insert(
+            "o/r",
+            "feat/x",
+            Presence::Worktree {
+                path: PathBuf::from("/r/wt/a#b"),
+            },
+        );
+        let f = Fake::default().ok(&new_session("a-b", "/r/wt/a##b"), "");
+        assert_eq!(start(&f, &local(), &idx, &pr()).unwrap().session, "a-b");
+    }
+
+    #[test]
+    fn command_placeholders_are_expanded_and_quoted() {
+        let mut l = local();
+        l.command = "claude -n {name} {branch}".into();
+        let mut p = pr();
+        p.head_ref = "x;rm".into();
+        let wt = "/r/.claude/worktrees/x;rm";
+        let f = Fake::default()
+            .ok(&git(&["fetch", "origin", "x;rm"]), "")
+            .ok(
+                &git(&[
+                    "worktree",
+                    "add",
+                    "--track",
+                    "-b",
+                    "x;rm",
+                    wt,
+                    "origin/x;rm",
+                ]),
+                "",
+            )
+            .ok(
+                &Fake::key(
+                    "tmux",
+                    &[
+                        "new-session",
+                        "-d",
+                        "-s",
+                        "x;rm",
+                        "-c",
+                        wt,
+                        "claude -n 'x;rm' 'x;rm'",
+                    ],
+                    None,
+                ),
+                "",
+            );
+        start(&f, &l, &SessionIndex::default(), &p).unwrap();
+    }
+
+    #[test]
+    fn existing_worktree_name_taken_by_other_session() {
+        let mut idx = SessionIndex::default();
+        idx.insert(
+            "o/r",
+            "feat/x",
+            Presence::Worktree {
+                path: PathBuf::from("/r/wt/my-dir"),
+            },
+        );
+        idx.add_session("my-dir");
+        let f = Fake::default().ok(&new_session("my-dir-1", "/r/wt/my-dir"), "");
+        assert_eq!(
+            start(&f, &local(), &idx, &pr()).unwrap().session,
+            "my-dir-1"
+        );
     }
 
     #[test]
