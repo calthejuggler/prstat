@@ -6,8 +6,12 @@ pub mod view;
 
 use crate::cache;
 use crate::config::Config;
+use crate::config::LocalConfig;
 use crate::github::{Client, Done, Fetcher, GithubError, Graphql, make_ready};
 use crate::list::{Card, cards};
+use crate::local::run::{Run, System};
+use crate::local::scan::{Presence, scan};
+use crate::local::start::{Started, start, switch};
 use crate::model::PullRequest;
 use app::{Action, App};
 use base64::Engine;
@@ -110,6 +114,74 @@ pub enum Event {
         pause_until: Option<DateTime<Utc>>,
     },
     ActionDone(Result<String, String>),
+    /// A fresh scan of tmux sessions and worktrees.
+    Sessions(crate::local::scan::SessionIndex),
+    /// A session start finished: the status-line note, or why it failed.
+    Started {
+        pr_id: String,
+        result: Result<String, String>,
+    },
+}
+
+/// The status-line note after a session start.
+pub fn started_message(started: &Started, in_tmux: bool) -> String {
+    let s = &started.session;
+    let mut msg = if in_tmux {
+        format!("started {s}")
+    } else {
+        format!("started {s}; attach with: tmux attach -t {s}")
+    };
+    if let Some(w) = &started.warning {
+        msg.push_str(" · ");
+        msg.push_str(w);
+    }
+    msg
+}
+
+/// Work for the session thread.
+#[derive(Debug)]
+pub enum SessionRequest {
+    Start(Box<PullRequest>),
+}
+
+/// How often the session thread looks at tmux and worktrees.
+const SCAN_EVERY: Duration = Duration::from_secs(5);
+
+/// Keeps the board's view of tmux sessions current and starts sessions.
+/// Separate from the GitHub worker so a slow fetch never delays it.
+fn session_worker(
+    run: &dyn Run,
+    local: &LocalConfig,
+    in_tmux: bool,
+    rx: &Receiver<SessionRequest>,
+    tx: &Sender<Event>,
+) {
+    let mut index = scan(run, local);
+    if tx.send(Event::Sessions(index.clone())).is_err() {
+        return;
+    }
+    loop {
+        let started = match rx.recv_timeout(SCAN_EVERY) {
+            Ok(SessionRequest::Start(pr)) => Some((pr.id.clone(), start(run, local, &index, &pr))),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        index = scan(run, local);
+        if tx.send(Event::Sessions(index.clone())).is_err() {
+            return;
+        }
+        if let Some((pr_id, result)) = started {
+            let result = result.and_then(|s| {
+                if in_tmux {
+                    switch(run, &format!("={}", s.session))?;
+                }
+                Ok(started_message(&s, in_tmux))
+            });
+            if tx.send(Event::Started { pr_id, result }).is_err() {
+                return;
+            }
+        }
+    }
 }
 
 /// The OSC 52 escape that asks the terminal to put `text` on the clipboard.
@@ -203,6 +275,7 @@ pub fn worker(
 pub fn run(cfg: Config, client: Client) -> std::io::Result<()> {
     let (req_tx, req_rx) = mpsc::channel();
     let (ev_tx, ev_rx) = mpsc::channel();
+    let ev_tx_for_sessions = ev_tx.clone();
     let worker_cfg = cfg.clone();
     let cache_file = cache::default_path();
     let cached = cache_file
@@ -231,14 +304,60 @@ pub fn run(cfg: Config, client: Client) -> std::io::Result<()> {
         );
     });
 
+    let (session_tx, session_rx) = mpsc::channel();
+    let in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
+    let local = cfg.local.clone();
+    let session_ev_tx = ev_tx_for_sessions;
+    std::thread::spawn(move || {
+        session_worker(&System, &local, in_tmux, &session_rx, &session_ev_tx);
+    });
+
     let mut terminal = ratatui::init();
     // Focus events let refresh slow down in the background; bracketed paste
     // stops pasted text from being read as key presses.
     let _ = execute!(std::io::stdout(), EnableFocusChange, EnableBracketedPaste);
-    let result = event_loop(&mut terminal, &mut app, &mut sched, &req_tx, &ev_rx);
+    let sessions = Sessions {
+        tx: session_tx,
+        in_tmux,
+    };
+    let result = event_loop(
+        &mut terminal,
+        &mut app,
+        &mut sched,
+        &req_tx,
+        &ev_rx,
+        &sessions,
+    );
     let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableFocusChange);
     ratatui::restore();
     result
+}
+
+/// The event loop's handle on the session thread.
+struct Sessions {
+    tx: Sender<SessionRequest>,
+    in_tmux: bool,
+}
+
+/// `a`: jump to the PR's live session, or ask the session thread to start one.
+fn attach(app: &mut App, pr: Box<PullRequest>, sessions: &Sessions) {
+    match app.sessions.get(&pr.repo, &pr.head_ref) {
+        Some(Presence::Live { target, .. }) if sessions.in_tmux => {
+            if let Err(e) = switch(&System, target) {
+                app.action_error = Some(e);
+            }
+        }
+        Some(Presence::Live { session, .. }) => {
+            app.message = Some(format!("attach with: tmux attach -t {session}"));
+        }
+        _ => {
+            app.message = Some(format!("starting session for #{}…", pr.number));
+            app.starting.insert(pr.id.clone());
+            if sessions.tx.send(SessionRequest::Start(pr)).is_err() {
+                app.action_error = Some("the session thread stopped; restart prstat".into());
+            }
+        }
+    }
 }
 
 fn event_loop(
@@ -247,6 +366,7 @@ fn event_loop(
     sched: &mut Scheduler,
     req_tx: &Sender<Request>,
     ev_rx: &Receiver<Event>,
+    sessions: &Sessions,
 ) -> std::io::Result<()> {
     let mut dirty = true;
     let mut last_draw = Instant::now();
@@ -277,6 +397,7 @@ fn event_loop(
                     }
                     Action::Refresh => request = Some(Request::Refresh),
                     Action::MakeReady(pr) => request = Some(Request::MakeReady(pr)),
+                    Action::Attach(pr) => attach(app, pr, sessions),
                 },
                 TermEvent::FocusGained => sched.focus(true),
                 TermEvent::FocusLost => sched.focus(false),
@@ -299,6 +420,8 @@ fn event_loop(
                     app.on_loaded(result, Local::now());
                 }
                 Event::ActionDone(result) => app.on_action_done(result),
+                Event::Sessions(index) => app.on_sessions(index),
+                Event::Started { pr_id, result } => app.on_started(&pr_id, result),
             }
         }
 
@@ -328,6 +451,28 @@ mod tests {
     use std::sync::mpsc;
 
     const PAGE: &str = include_str!("../../tests/fixtures/search_page.json");
+
+    #[test]
+    fn started_message_inside_and_outside_tmux() {
+        let s = Started {
+            session: "x".into(),
+            warning: None,
+        };
+        assert_eq!(started_message(&s, true), "started x");
+        assert_eq!(
+            started_message(&s, false),
+            "started x; attach with: tmux attach -t x"
+        );
+        let w = Started {
+            session: "x".into(),
+            warning: Some("local feat/x has diverged from origin".into()),
+        };
+        assert_eq!(
+            started_message(&w, true),
+            "started x · local feat/x has diverged from origin"
+        );
+    }
+
     const EMPTY: &str = r#"{"x":{"clientMutationId":null}}"#;
 
     fn run_worker(api: &FakeApi, requests: Vec<Request>) -> Vec<Event> {

@@ -3,9 +3,11 @@
 use crate::classify::Column;
 use crate::config::Config;
 use crate::list::{Card, visible_columns};
+use crate::local::scan::SessionIndex;
 use crate::model::PullRequest;
 use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
@@ -25,6 +27,8 @@ pub enum Action {
     Copy(String),
     Refresh,
     MakeReady(Box<PullRequest>),
+    /// Jump to the PR's tmux session, starting one if needed.
+    Attach(Box<PullRequest>),
 }
 
 pub struct App {
@@ -51,6 +55,10 @@ pub struct App {
     pub bot_name: Option<String>,
     /// Automatic refresh is held off until then (rate limiting).
     pub paused_until: Option<DateTime<Local>>,
+    /// The latest scan of tmux sessions and worktrees.
+    pub sessions: SessionIndex,
+    /// PR ids whose session is being started.
+    pub starting: BTreeSet<String>,
 }
 
 impl App {
@@ -71,6 +79,8 @@ impl App {
             cached: false,
             bot_name: cfg.bot.as_ref().map(|b| b.name.clone()),
             paused_until: None,
+            sessions: SessionIndex::default(),
+            starting: BTreeSet::new(),
         }
     }
 
@@ -162,6 +172,13 @@ impl App {
                 self.loading = true;
                 return Action::Refresh;
             }
+            KeyCode::Char('a') => {
+                if let Some(card) = self.selected()
+                    && !self.starting.contains(&card.pr.id)
+                {
+                    return Action::Attach(Box::new(card.pr.clone()));
+                }
+            }
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('q') => return Action::Quit,
             _ => {}
@@ -209,6 +226,16 @@ impl App {
         self.on_loaded(Ok(cards), fetched_at);
         self.loading = true;
         self.cached = true;
+    }
+
+    pub fn on_sessions(&mut self, index: SessionIndex) {
+        self.sessions = index;
+    }
+
+    /// A session start for `pr_id` finished.
+    pub fn on_started(&mut self, pr_id: &str, result: Result<String, String>) {
+        self.starting.remove(pr_id);
+        self.on_action_done(result);
     }
 
     pub fn on_action_done(&mut self, result: Result<String, String>) {
@@ -336,6 +363,49 @@ mod tests {
         let url = app.selected().unwrap().pr.url.clone();
         assert_eq!(app.on_key(code(KeyCode::Enter)), Action::Open(url.clone()));
         assert_eq!(app.on_key(key('o')), Action::Open(url));
+    }
+
+    #[test]
+    fn a_attaches_selected() {
+        let mut app = loaded();
+        assert!(matches!(app.on_key(key('a')), Action::Attach(p) if p.number == 1));
+    }
+
+    #[test]
+    fn a_does_nothing_in_help() {
+        let mut app = loaded();
+        app.on_key(key('?'));
+        assert_eq!(app.on_key(key('a')), Action::None);
+    }
+
+    #[test]
+    fn a_ignored_while_starting() {
+        let mut app = loaded();
+        let id = app.selected().unwrap().pr.id.clone();
+        app.starting.insert(id);
+        assert_eq!(app.on_key(key('a')), Action::None);
+    }
+
+    #[test]
+    fn on_started_clears_and_reports() {
+        let mut app = loaded();
+        app.starting.insert("PR_1".into());
+        app.starting.insert("PR_2".into());
+        app.on_started("PR_1", Ok("started x".into()));
+        assert_eq!(app.message.as_deref(), Some("started x"));
+        assert!(!app.starting.contains("PR_1"));
+        app.on_started("PR_2", Err("boom".into()));
+        assert_eq!(app.action_error.as_deref(), Some("boom"));
+        assert!(app.starting.is_empty());
+    }
+
+    #[test]
+    fn on_sessions_replaces_index() {
+        let mut app = loaded();
+        let mut idx = crate::local::scan::SessionIndex::default();
+        idx.add_session("x");
+        app.on_sessions(idx.clone());
+        assert_eq!(app.sessions, idx);
     }
 
     #[test]
