@@ -27,7 +27,7 @@ pub enum Action {
     Copy(String),
     Refresh,
     MakeReady(Box<PullRequest>),
-    /// Jump to the PR's tmux session, starting one if needed.
+    /// Run the attach hook for this PR.
     Attach(Box<PullRequest>),
 }
 

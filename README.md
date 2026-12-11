@@ -127,8 +127,8 @@ repos = { "my-org/api" = "~/code/api" }
 
 # Optional: commands for `a` and the card markers (see "Hooks" below).
 [hooks]
-attach = "prstat-tmux attach"
-status = "prstat-tmux status"
+attach = "my-attach"
+status = "my-status"
 ```
 
 Unknown keys are an error, so typos are caught.
