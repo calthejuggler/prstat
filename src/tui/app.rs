@@ -3,8 +3,8 @@
 use crate::classify::Column;
 use crate::config::Config;
 use crate::list::{Card, visible_columns};
-use crate::local::scan::SessionIndex;
 use crate::model::PullRequest;
+use crate::tmux::scan::SessionIndex;
 use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::BTreeSet;
@@ -232,6 +232,15 @@ impl App {
         self.cached = true;
     }
 
+    /// The PR's session or worktree. None for a fork PR: its branch name
+    /// says nothing about local branches of the same name (often `main`).
+    pub fn presence(&self, pr: &PullRequest) -> Option<&crate::tmux::scan::Presence> {
+        if pr.is_cross_repository {
+            return None;
+        }
+        self.sessions.get(&pr.repo, &pr.head_ref)
+    }
+
     pub fn on_sessions(&mut self, index: SessionIndex) {
         self.sessions = index;
     }
@@ -422,9 +431,26 @@ mod tests {
     }
 
     #[test]
+    fn fork_prs_have_no_presence() {
+        use crate::tmux::scan::Presence;
+        let live = Presence::Live {
+            target: "%1".into(),
+            session: "x".into(),
+        };
+        let mut app = loaded();
+        let mut idx = SessionIndex::default();
+        idx.insert("o/r", "feat/x", live.clone());
+        app.on_sessions(idx);
+        let mut p = crate::model::testutil::pr();
+        assert_eq!(app.presence(&p), Some(&live));
+        p.is_cross_repository = true;
+        assert_eq!(app.presence(&p), None);
+    }
+
+    #[test]
     fn on_sessions_replaces_index() {
         let mut app = loaded();
-        let mut idx = crate::local::scan::SessionIndex::default();
+        let mut idx = crate::tmux::scan::SessionIndex::default();
         idx.add_session("x");
         app.on_sessions(idx.clone());
         assert_eq!(app.sessions, idx);

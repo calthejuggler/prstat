@@ -9,10 +9,11 @@ use crate::config::Config;
 use crate::config::LocalConfig;
 use crate::github::{Client, Done, Fetcher, GithubError, Graphql, make_ready};
 use crate::list::{Card, cards};
-use crate::local::scan::{Presence, scan};
-use crate::local::start::{Started, start, switch};
 use crate::model::PullRequest;
 use crate::run::{Run, System};
+use crate::tmux::scan::{Presence, scan};
+use crate::tmux::start::{Started, start, switch};
+use crate::tmux::{Settings, Target};
 use app::{Action, App};
 use base64::Engine;
 use chrono::{DateTime, Local, TimeDelta, Utc};
@@ -115,7 +116,7 @@ pub enum Event {
     },
     ActionDone(Result<String, String>),
     /// A fresh scan of tmux sessions and worktrees.
-    Sessions(crate::local::scan::SessionIndex),
+    Sessions(crate::tmux::scan::SessionIndex),
     /// A session start finished: the status-line note, or why it failed.
     Started {
         pr_id: String,
@@ -140,6 +141,27 @@ pub fn started_message(started: &Started, in_tmux: bool) -> String {
     msg
 }
 
+/// The built-in session start's settings, from `[local]`.
+fn settings(local: &LocalConfig) -> Settings {
+    Settings {
+        command: local.command.clone(),
+        worktree_dir: local.worktree_dir.clone(),
+        session_name: local.session_name.clone(),
+        start: local.start.clone(),
+    }
+}
+
+/// What the built-in session start needs to know about `pr`.
+fn target(pr: &PullRequest, local: &LocalConfig) -> Target {
+    Target {
+        repo: pr.repo.clone(),
+        number: pr.number,
+        branch: pr.head_ref.clone(),
+        fork: pr.is_cross_repository,
+        repo_path: local.repo_path(&pr.repo).map(Path::to_path_buf),
+    }
+}
+
 /// Work for the session thread.
 #[derive(Debug)]
 pub enum SessionRequest {
@@ -158,17 +180,20 @@ fn session_worker(
     rx: &Receiver<SessionRequest>,
     tx: &Sender<Event>,
 ) {
-    let mut index = scan(run, local);
+    let mut index = scan(run, &local.repos);
     if tx.send(Event::Sessions(index.clone())).is_err() {
         return;
     }
     loop {
         let started = match rx.recv_timeout(SCAN_EVERY) {
-            Ok(SessionRequest::Start(pr)) => Some((pr.id.clone(), start(run, local, &index, &pr))),
+            Ok(SessionRequest::Start(pr)) => Some((
+                pr.id.clone(),
+                start(run, &settings(local), &index, &target(&pr, local)),
+            )),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
-        index = scan(run, local);
+        index = scan(run, &local.repos);
         if tx.send(Event::Sessions(index.clone())).is_err() {
             return;
         }
@@ -316,7 +341,7 @@ pub fn run(cfg: Config, client: Client) -> std::io::Result<()> {
 
     let (session_tx, session_rx) = mpsc::channel();
     let in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
-    app.exit_on_attach = in_popup(
+    app.exit_on_attach = crate::tmux::in_popup(
         std::env::var_os("TMUX").as_deref(),
         std::env::var_os("TMUX_PANE").as_deref(),
     );
@@ -353,11 +378,6 @@ pub fn run(cfg: Config, client: Client) -> std::io::Result<()> {
     result
 }
 
-/// Running in a tmux popup: tmux sets `TMUX` there but not `TMUX_PANE`.
-fn in_popup(tmux: Option<&std::ffi::OsStr>, pane: Option<&std::ffi::OsStr>) -> bool {
-    tmux.is_some_and(|v| !v.is_empty()) && pane.is_none_or(|v| v.is_empty())
-}
-
 /// The event loop's handle on the session thread.
 struct Sessions {
     tx: Sender<SessionRequest>,
@@ -367,7 +387,7 @@ struct Sessions {
 /// `a`: jump to the PR's live session, or ask the session thread to start one.
 /// Returns whether tmux was switched just now.
 fn attach(app: &mut App, pr: Box<PullRequest>, sessions: &Sessions) -> bool {
-    match app.sessions.for_pr(&pr) {
+    match app.presence(&pr) {
         Some(Presence::Live { target, .. }) if sessions.in_tmux => {
             match switch(&System::default(), target) {
                 Ok(()) => return true,
@@ -489,17 +509,6 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
-
-    #[test]
-    fn popup_is_tmux_without_a_pane() {
-        use std::ffi::OsStr;
-        let sock = Some(OsStr::new("/tmp/tmux-1000/default,1,0"));
-        assert!(in_popup(sock, None));
-        assert!(in_popup(sock, Some(OsStr::new(""))));
-        assert!(!in_popup(sock, Some(OsStr::new("%3"))));
-        assert!(!in_popup(None, None));
-        assert!(!in_popup(Some(OsStr::new("")), None));
-    }
 
     const PAGE: &str = include_str!("../../tests/fixtures/search_page.json");
 

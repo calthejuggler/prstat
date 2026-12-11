@@ -3,8 +3,7 @@
 use super::name;
 use super::scan::{Presence, SessionIndex};
 use super::template::expand;
-use crate::config::LocalConfig;
-use crate::model::PullRequest;
+use super::{Settings, Target};
 use crate::run::Run;
 
 /// A session that now exists.
@@ -17,21 +16,22 @@ pub struct Started {
 
 /// Makes sure `pr` has a session: creates its worktree on the PR branch if
 /// there is none (fast-forwarding a local branch that is only behind), then
-/// runs `local.command` in a new detached tmux session. With `local.start`
-/// set, runs that instead. Does not switch to the session.
+/// runs `settings.command` in a new detached tmux session. With
+/// `settings.start` set, runs that instead. Does not switch to the session.
 pub fn start(
     run: &dyn Run,
-    local: &LocalConfig,
+    local: &Settings,
     index: &SessionIndex,
-    pr: &PullRequest,
+    pr: &Target,
 ) -> Result<Started, String> {
-    let repo_path = local
-        .repo_path(&pr.repo)
+    let repo_path = pr
+        .repo_path
+        .as_deref()
         .ok_or_else(|| format!("add \"{}\" to [local.repos] to start sessions", pr.repo))?;
-    if pr.is_cross_repository {
+    if pr.fork {
         return Err("can't start sessions for PRs from forks".into());
     }
-    let branch = pr.head_ref.as_str();
+    let branch = pr.branch.as_str();
     let existing = match index.get(&pr.repo, branch) {
         Some(Presence::Live { session, .. }) => {
             return Ok(Started {
@@ -132,17 +132,24 @@ pub fn switch(run: &dyn Run, target: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local::scan::Presence;
-    use crate::model::testutil::pr;
     use crate::run::Fake;
+    use crate::tmux::scan::Presence;
     use std::path::PathBuf;
 
     const WT: &str = "/r/.claude/worktrees/x";
 
-    fn local() -> LocalConfig {
-        let mut l = LocalConfig::default();
-        l.repos.insert("o/r".into(), PathBuf::from("/r"));
-        l
+    fn local() -> Settings {
+        Settings::default()
+    }
+
+    fn pr() -> Target {
+        Target {
+            repo: "o/r".into(),
+            number: 1,
+            branch: "feat/x".into(),
+            fork: false,
+            repo_path: Some(PathBuf::from("/r")),
+        }
     }
 
     fn git(args: &[&str]) -> String {
@@ -171,7 +178,9 @@ mod tests {
     #[test]
     fn unconfigured_repo() {
         let f = Fake::default();
-        let e = start(&f, &LocalConfig::default(), &SessionIndex::default(), &pr()).unwrap_err();
+        let mut p = pr();
+        p.repo_path = None;
+        let e = start(&f, &local(), &SessionIndex::default(), &p).unwrap_err();
         assert_eq!(e, "add \"o/r\" to [local.repos] to start sessions");
     }
 
@@ -179,7 +188,7 @@ mod tests {
     fn fork_refused() {
         let f = Fake::default();
         let mut p = pr();
-        p.is_cross_repository = true;
+        p.fork = true;
         let e = start(&f, &local(), &SessionIndex::default(), &p).unwrap_err();
         assert_eq!(e, "can't start sessions for PRs from forks");
         assert!(f.calls().is_empty());
@@ -303,8 +312,9 @@ mod tests {
 
     #[test]
     fn paths_with_spaces() {
-        let mut l = LocalConfig::default();
-        l.repos.insert("o/r".into(), PathBuf::from("/my repos/r"));
+        let l = local();
+        let mut p = pr();
+        p.repo_path = Some(PathBuf::from("/my repos/r"));
         let wt = "/my repos/r/.claude/worktrees/x";
         let f = Fake::default()
             .ok(
@@ -329,9 +339,7 @@ mod tests {
             )
             .ok(&new_session("x", wt), "");
         assert_eq!(
-            start(&f, &l, &SessionIndex::default(), &pr())
-                .unwrap()
-                .session,
+            start(&f, &l, &SessionIndex::default(), &p).unwrap().session,
             "x"
         );
     }
@@ -341,7 +349,7 @@ mod tests {
         let mut l = local();
         l.start = Some("mk {branch} {path}".into());
         let mut p = pr();
-        p.head_ref = "a b".into();
+        p.branch = "a b".into();
         let script = "mk 'a b' '/r/.claude/worktrees/a-b'";
         let f = Fake::default().ok(&Fake::key("sh", &["-c", script], Some("/r")), "");
         let s = start(&f, &l, &SessionIndex::default(), &p).unwrap();
@@ -381,7 +389,7 @@ mod tests {
         let mut l = local();
         l.command = "claude -n {name} {branch}".into();
         let mut p = pr();
-        p.head_ref = "x;rm".into();
+        p.branch = "x;rm".into();
         let wt = "/r/.claude/worktrees/x;rm";
         let f = Fake::default()
             .ok(&git(&["fetch", "origin", "x;rm"]), "")

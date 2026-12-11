@@ -7,7 +7,7 @@ pub mod classify;
 pub mod config;
 pub mod github;
 pub mod list;
-pub mod local;
 pub mod model;
 pub mod run;
+pub mod tmux;
 pub mod tui;

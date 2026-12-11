@@ -2,7 +2,7 @@
 //!
 //! The file is only ever read. Under Nix it is a read-only store path.
 
-use crate::local::template;
+use crate::tmux::template;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io;

@@ -1,9 +1,10 @@
 [package]
 name = "prstat"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 # let-chains in edition 2024
 rust-version = "1.88"
+default-run = "prstat"
 description = "A board of your open pull requests, sorted by what each needs next"
 readme = "README.md"
 license = "MIT"

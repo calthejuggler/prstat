@@ -1,6 +1,5 @@
 //! Which PRs have a live tmux session, or at least a worktree.
 
-use crate::config::LocalConfig;
 use crate::run::Run;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -27,13 +26,9 @@ impl SessionIndex {
         self.entries.get(&(repo.to_lowercase(), branch.to_string()))
     }
 
-    /// The PR's presence. None for a fork PR: its branch name says nothing
-    /// about local branches of the same name (often `main`).
-    pub fn for_pr(&self, pr: &crate::model::PullRequest) -> Option<&Presence> {
-        if pr.is_cross_repository {
-            return None;
-        }
-        self.get(&pr.repo, &pr.head_ref)
+    /// Every `((repo, branch), presence)`, sorted.
+    pub fn entries(&self) -> impl Iterator<Item = (&(String, String), &Presence)> {
+        self.entries.iter()
     }
 
     /// Every tmux session name seen.
@@ -96,8 +91,9 @@ pub fn parse_worktrees(porcelain: &str) -> Vec<(String, PathBuf)> {
     out
 }
 
-/// Looks at tmux panes and the configured repos' worktrees.
-pub fn scan(run: &dyn Run, local: &LocalConfig) -> SessionIndex {
+/// Looks at tmux panes and the worktrees of `repos` (`owner/name`,
+/// lowercased, to the main clone).
+pub fn scan(run: &dyn Run, repos: &BTreeMap<String, PathBuf>) -> SessionIndex {
     let mut idx = SessionIndex::default();
     let panes = run
         .run("tmux", &["list-panes", "-a", "-F", PANE_FORMAT], None)
@@ -125,7 +121,7 @@ pub fn scan(run: &dyn Run, local: &LocalConfig) -> SessionIndex {
             );
         }
     }
-    for (repo, repo_path) in &local.repos {
+    for (repo, repo_path) in repos {
         let Ok(out) = run.run("git", &["worktree", "list", "--porcelain"], Some(repo_path)) else {
             continue;
         };
@@ -182,16 +178,6 @@ mod tests {
     }
 
     #[test]
-    fn fork_prs_have_no_presence() {
-        let mut idx = SessionIndex::default();
-        idx.insert("o/r", "feat/x", live("%1", "x"));
-        let mut p = crate::model::testutil::pr();
-        assert_eq!(idx.for_pr(&p), Some(&live("%1", "x")));
-        p.is_cross_repository = true;
-        assert_eq!(idx.for_pr(&p), None);
-    }
-
-    #[test]
     fn remote_shapes() {
         for url in [
             "git@github.com:O/R.git",
@@ -225,7 +211,7 @@ mod tests {
     fn live_from_pane() {
         let fake = Fake::default().ok(PANES, "%1\tx\t1\t/w/x\n");
         let fake = git_at(fake, "/w/x", "feat/x", "git@github.com:o/r.git");
-        let idx = scan(&fake, &LocalConfig::default());
+        let idx = scan(&fake, &BTreeMap::new());
         assert_eq!(idx.get("O/R", "feat/x"), Some(&live("%1", "x")));
         assert!(idx.session_names().contains("x"));
     }
@@ -235,7 +221,7 @@ mod tests {
         // git answers from a subdirectory too, so the pane still counts.
         let fake = Fake::default().ok(PANES, "%3\tx\t1\t/w/x/src\n");
         let fake = git_at(fake, "/w/x/src", "feat/x", "https://github.com/o/r");
-        let idx = scan(&fake, &LocalConfig::default());
+        let idx = scan(&fake, &BTreeMap::new());
         assert_eq!(idx.get("o/r", "feat/x"), Some(&live("%3", "x")));
     }
 
@@ -243,14 +229,14 @@ mod tests {
     fn active_pane_preferred() {
         let fake = Fake::default().ok(PANES, "%1\tx\t0\t/w/x\n%2\tx\t1\t/w/x\n");
         let fake = git_at(fake, "/w/x", "feat/x", "https://github.com/o/r");
-        let idx = scan(&fake, &LocalConfig::default());
+        let idx = scan(&fake, &BTreeMap::new());
         assert_eq!(idx.get("o/r", "feat/x"), Some(&live("%2", "x")));
     }
 
     #[test]
     fn worktree_only() {
-        let mut local = LocalConfig::default();
-        local.repos.insert("o/r".into(), PathBuf::from("/r"));
+        let mut local = BTreeMap::new();
+        local.insert("o/r".to_string(), PathBuf::from("/r"));
         let fake = Fake::default().ok(PANES, "").ok(
             &Fake::key("git", &["worktree", "list", "--porcelain"], Some("/r")),
             "worktree /r/.claude/worktrees/y\nHEAD a\nbranch refs/heads/feat/y\n",
@@ -266,8 +252,8 @@ mod tests {
 
     #[test]
     fn live_beats_worktree() {
-        let mut local = LocalConfig::default();
-        local.repos.insert("o/r".into(), PathBuf::from("/r"));
+        let mut local = BTreeMap::new();
+        local.insert("o/r".to_string(), PathBuf::from("/r"));
         let fake = Fake::default().ok(PANES, "%1\ty\t1\t/r/wt/y\n").ok(
             &Fake::key("git", &["worktree", "list", "--porcelain"], Some("/r")),
             "worktree /r/wt/y\nHEAD a\nbranch refs/heads/feat/y\n",
@@ -279,8 +265,8 @@ mod tests {
 
     #[test]
     fn no_tmux() {
-        let mut local = LocalConfig::default();
-        local.repos.insert("o/r".into(), PathBuf::from("/r"));
+        let mut local = BTreeMap::new();
+        local.insert("o/r".to_string(), PathBuf::from("/r"));
         let fake = Fake::default().err(PANES, "no server running").ok(
             &Fake::key("git", &["worktree", "list", "--porcelain"], Some("/r")),
             "worktree /r/wt/y\nHEAD a\nbranch refs/heads/feat/y\n",
@@ -297,7 +283,7 @@ mod tests {
     fn non_repo_and_detached_panes_skipped() {
         let fake = Fake::default().ok(PANES, "%1\ta\t1\t/tmp\n%2\tb\t1\t/w/d\n");
         let fake = git_at(fake, "/w/d", "HEAD", "https://github.com/o/r");
-        let idx = scan(&fake, &LocalConfig::default());
+        let idx = scan(&fake, &BTreeMap::new());
         assert_eq!(idx.get("o/r", "HEAD"), None);
         assert_eq!(idx.session_names().len(), 2);
     }

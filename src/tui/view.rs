@@ -1,8 +1,8 @@
 //! Drawing the board.
 
 use crate::list::Card;
-use crate::local::scan::Presence;
 use crate::model::PullRequest;
+use crate::tmux::scan::Presence;
 use crate::tui::app::{App, Mode};
 use crate::tui::theme::{
     self, BASE_BG, ERROR_FG, HINT_FG, INVERSE_FG, MUTED_FG, QUESTION_BG, SELECTED_BG, STALE_FG,
@@ -153,7 +153,7 @@ fn render_column(app: &App, ci: usize, rect: Rect, frame: &mut Frame, now: DateT
             width: body.width,
             height: CARD_HEIGHT,
         };
-        let presence = app.sessions.for_pr(&card.pr);
+        let presence = app.presence(&card.pr);
         render_card(card, presence, active && i == row, r, frame, now);
     }
 }
@@ -363,8 +363,8 @@ mod tests {
     use super::*;
     use crate::classify::{Column, Reason};
     use crate::list::testutil::card;
-    use crate::local::scan::SessionIndex;
     use crate::model::testutil::cfg;
+    use crate::tmux::scan::SessionIndex;
     use crate::tui::app::{App, Mode};
     use crate::tui::theme;
     use chrono::{Local, TimeDelta, TimeZone};

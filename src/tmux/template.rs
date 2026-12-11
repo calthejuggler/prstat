@@ -1,4 +1,4 @@
-//! `{placeholder}` templates in the `[local]` config.
+//! `{placeholder}` templates for worktree paths, session names and commands.
 
 /// Every placeholder a template may use. `{path}` is only for `start`.
 pub const KEYS: &[&str] = &["repo", "repo_path", "branch", "number", "name", "path"];
