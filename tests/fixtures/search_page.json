@@ -10,6 +10,8 @@
         "isDraft": false,
         "updatedAt": "2026-12-04T19:31:05Z",
         "headRefOid": "83d0c8664cb4aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "headRefName": "worktree-cloudflare-purging-race",
+        "isCrossRepository": false,
         "author": { "login": "calthejuggler" },
         "repository": { "nameWithOwner": "acme/api" },
         "reviewRequests": { "nodes": [
@@ -52,6 +54,8 @@
         "isDraft": true,
         "updatedAt": "2026-11-20T10:00:00Z",
         "headRefOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "headRefName": "feat/other",
+        "isCrossRepository": true,
         "author": { "login": "calthejuggler" },
         "repository": { "nameWithOwner": "acme/infra" },
         "reviewRequests": { "nodes": [] },

@@ -16,7 +16,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Bumped whenever the stored shape changes; older files are ignored.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -106,6 +106,11 @@ pub fn save(path: &Path, snap: &Snapshot) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn version_bumped_for_head_ref() {
+        assert_eq!(VERSION, 2);
+    }
+
     use super::*;
     use crate::config::Config;
     use crate::model::testutil::{at, pr};

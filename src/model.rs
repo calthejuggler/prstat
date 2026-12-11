@@ -57,6 +57,10 @@ pub struct PullRequest {
     pub is_draft: bool,
     /// Full head commit sha.
     pub head_oid: String,
+    /// Head branch name, e.g. `feat/x`.
+    pub head_ref: String,
+    /// Opened from another repository (a fork).
+    pub is_cross_repository: bool,
     pub updated_at: DateTime<Utc>,
     /// Requested user and bot logins. Team requests are omitted.
     pub requested_reviewers: Vec<String>,
@@ -91,6 +95,8 @@ pub mod testutil {
             author: "me".into(),
             is_draft: false,
             head_oid: "61e06b0dc672aaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            head_ref: "feat/x".into(),
+            is_cross_repository: false,
             updated_at: at(0),
             requested_reviewers: vec![],
             reviews: vec![],

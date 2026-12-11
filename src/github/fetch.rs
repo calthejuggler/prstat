@@ -36,7 +36,7 @@ fn search_query() -> String {
          search(query:$q,type:ISSUE,first:$first,after:$after){{\
          issueCount pageInfo{{hasNextPage endCursor}} \
          nodes{{... on PullRequest{{\
-         id number title url isDraft updatedAt headRefOid \
+         id number title url isDraft updatedAt headRefOid headRefName isCrossRepository \
          author{{login}} repository{{nameWithOwner}} \
          reviewRequests(first:50){{nodes{{requestedReviewer{{__typename ... on User{{login}} ... on Bot{{login}}}}}}}} \
          reviews(first:100){{pageInfo{{hasNextPage endCursor}} nodes{{{REVIEW_FIELDS}}}}} \
@@ -173,6 +173,8 @@ struct RawPr {
     is_draft: bool,
     updated_at: DateTime<Utc>,
     head_ref_oid: String,
+    head_ref_name: String,
+    is_cross_repository: bool,
     author: Option<Login>,
     repository: NameWithOwner,
     review_requests: Connection<RawRequest>,
@@ -292,6 +294,8 @@ fn into_model(api: &dyn Graphql, raw: RawPr) -> Result<PullRequest, GithubError>
         author: raw.author.map(|a| a.login).unwrap_or_default(),
         is_draft: raw.is_draft,
         head_oid: raw.head_ref_oid,
+        head_ref: raw.head_ref_name,
+        is_cross_repository: raw.is_cross_repository,
         updated_at: raw.updated_at,
         requested_reviewers,
         reviews,
@@ -426,6 +430,17 @@ mod tests {
 
     fn marker_cfg() -> Config {
         Config::from_toml("[bot]\nlogin = \"b\"\nquestion_marker = \"q\"").unwrap()
+    }
+
+    #[test]
+    fn parses_head_ref_and_fork_flag() {
+        let api = FakeApi::ok(&[PAGE]);
+        let prs = fetch_prs(&api, &cfg(r#"["a/b"]"#)).unwrap().prs;
+        assert_eq!(prs[0].head_ref, "worktree-cloudflare-purging-race");
+        assert!(!prs[0].is_cross_repository);
+        assert_eq!(prs[1].head_ref, "feat/other");
+        assert!(prs[1].is_cross_repository);
+        assert!(search_query().contains("headRefName isCrossRepository"));
     }
 
     #[test]
