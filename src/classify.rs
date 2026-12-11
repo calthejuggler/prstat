@@ -6,7 +6,9 @@
 //!    hasn't reviewed and hasn't posted a status comment.
 //! 2. Fix comments: an open thread from a human, or from the bot when it
 //!    isn't busy (see rule 3); an unanswered bot question; or a human whose
-//!    verdict is "changes requested" and who hasn't been re-requested.
+//!    verdict is "changes requested" and who hasn't been re-requested. With
+//!    `reviewers.author_reply_resolves`, a thread the author replied to last
+//!    isn't open.
 //! 3. Waiting for bot: the bot is requested, or its status comment is missing
 //!    or doesn't say the review was submitted.
 //! 4. Self-review: the bot's latest verdict was dismissed (say, on push), so
@@ -20,7 +22,7 @@
 
 use crate::bot;
 use crate::config::Config;
-use crate::model::{Actor, PullRequest, Review, ReviewState};
+use crate::model::{Actor, PullRequest, Review, ReviewState, Thread};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -185,10 +187,19 @@ pub fn classify(pr: &PullRequest, cfg: &Config) -> Classification {
     // The bot never resolves its own threads; the author does, often only
     // after the bot's next review. While that review runs, the bot's threads
     // are waiting on the bot, not on the author.
+    // With `author_reply_resolves`, the author answering a thread settles it
+    // until someone replies after them.
+    let author_replied = |t: &&Thread| {
+        cfg.author_reply_resolves
+            && t.last_author
+                .as_ref()
+                .is_some_and(|a| a.login.eq_ignore_ascii_case(&pr.author))
+    };
     let open_threads = pr
         .threads
         .iter()
         .filter(|t| !t.is_resolved)
+        .filter(|t| !author_replied(t))
         .filter(|t| {
             t.author
                 .as_ref()
@@ -612,8 +623,47 @@ mod tests {
                 login: "some-app".into(),
                 is_bot_account: true,
             }),
+            last_author: None,
         });
         assert_eq!(col(&p), Column::Lfr);
+    }
+
+    fn replied(first: &str, last: &str) -> crate::model::Thread {
+        let mut t = thread(Some(first), false);
+        t.last_author = Some(Actor {
+            login: last.into(),
+            is_bot_account: false,
+        });
+        t
+    }
+
+    fn replies_resolve() -> Config {
+        let mut c = cfg();
+        c.author_reply_resolves = true;
+        c
+    }
+
+    #[test]
+    fn author_reply_resolves_thread_when_enabled() {
+        let mut p = lfr_pr();
+        p.threads.push(replied("sam", &p.author.to_uppercase()));
+        assert_eq!(classify(&p, &replies_resolve()).column, Column::Lfr);
+    }
+
+    #[test]
+    fn author_reply_leaves_thread_open_when_disabled() {
+        let mut p = lfr_pr();
+        p.threads.push(replied("sam", &p.author.clone()));
+        assert_eq!(col(&p), Column::FixComments);
+    }
+
+    #[test]
+    fn a_later_reply_from_someone_else_reopens_the_thread() {
+        let mut p = lfr_pr();
+        p.threads.push(replied("sam", "sam"));
+        let c = classify(&p, &replies_resolve());
+        assert_eq!(c.column, Column::FixComments);
+        assert!(c.reasons.contains(&Reason::OpenThreads(1)));
     }
 
     #[test]

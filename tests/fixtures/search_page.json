@@ -32,7 +32,7 @@
         "reviewThreads": {
           "pageInfo": { "hasNextPage": false, "endCursor": null },
           "nodes": [
-            { "isResolved": false, "isOutdated": true, "comments": { "nodes": [ { "author": { "__typename": "User", "login": "review-bot" } } ] } },
+            { "isResolved": false, "isOutdated": true, "comments": { "nodes": [ { "author": { "__typename": "User", "login": "review-bot" } } ] }, "last": { "nodes": [ { "author": { "__typename": "User", "login": "calthejuggler" } } ] } },
             { "isResolved": false, "isOutdated": false, "comments": { "nodes": [ { "author": null } ] } },
             { "isResolved": true, "isOutdated": false, "comments": { "nodes": [ { "author": { "__typename": "Bot", "login": "coderabbitai" } } ] } }
           ]

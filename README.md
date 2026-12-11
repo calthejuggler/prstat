@@ -142,6 +142,10 @@ question_marker = "<!-- my-review-bot:question"
 # ending in [bot]) are already skipped, so this is for bots that run as
 # ordinary user accounts.
 ignore = ["coderabbitai", "github-actions"]
+# Optional. A review thread whose latest comment is yours counts as resolved,
+# until someone replies after you. Costs a little more GitHub API budget per
+# refresh. Default false.
+author_reply_resolves = false
 
 # Optional: where your clones live, passed to hooks (see "Hooks" below).
 [local]
@@ -192,7 +196,9 @@ A reviewer's verdict is their latest approve or request-changes review.
 approval), and a dismissed review leaves them with no verdict.
 
 Reviewers are everyone except you, the bot, GitHub App bots and accounts in
-`reviewers.ignore`. Threads from deleted accounts still count.
+`reviewers.ignore`. Threads from deleted accounts still count. With
+`reviewers.author_reply_resolves`, a thread you replied to last doesn't
+count; a later reply from anyone else makes it count again.
 
 Without a `[bot]` table the board has four columns: drafts are Self-review,
 open threads or requested changes are Fix comments, and the rest are LFR or

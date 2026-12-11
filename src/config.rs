@@ -38,6 +38,8 @@ pub struct Config {
     pub api_url: String,
     pub bot: Option<BotConfig>,
     pub ignore_reviewers: Vec<String>,
+    /// A thread whose latest comment is the PR author's counts as resolved.
+    pub author_reply_resolves: bool,
     pub local: LocalConfig,
     pub hooks: HooksConfig,
     /// How the selected card shows a title too long to fit.
@@ -91,6 +93,7 @@ impl Default for Config {
             api_url: DEFAULT_API_URL.to_string(),
             bot: None,
             ignore_reviewers: Vec::new(),
+            author_reply_resolves: false,
             local: LocalConfig::default(),
             hooks: HooksConfig::default(),
             title_scroll: TitleScroll::default(),
@@ -236,6 +239,8 @@ struct RawBot {
 struct RawReviewers {
     #[serde(default)]
     ignore: Vec<String>,
+    #[serde(default)]
+    author_reply_resolves: bool,
 }
 
 fn is_name(s: &str) -> bool {
@@ -350,6 +355,10 @@ impl Config {
             refresh_seconds,
             api_url: raw.api_url.unwrap_or_else(|| DEFAULT_API_URL.to_string()),
             bot,
+            author_reply_resolves: raw
+                .reviewers
+                .as_ref()
+                .is_some_and(|r| r.author_reply_resolves),
             ignore_reviewers: raw.reviewers.map(|r| r.ignore).unwrap_or_default(),
             local,
             hooks,
@@ -679,6 +688,23 @@ ignore = ["coderabbitai"]
     fn local_repo_key_must_be_owner_name() {
         assert!(Config::from_toml("[local.repos]\n\"abs\" = \"/p\"").is_err());
     }
+    #[test]
+    fn author_reply_resolves_defaults_off() {
+        assert!(!Config::from_toml("").unwrap().author_reply_resolves);
+        assert!(!Config::default().author_reply_resolves);
+        assert!(
+            !Config::from_toml("[reviewers]\nignore = []")
+                .unwrap()
+                .author_reply_resolves
+        );
+    }
+
+    #[test]
+    fn author_reply_resolves_parses() {
+        let c = Config::from_toml("[reviewers]\nauthor_reply_resolves = true").unwrap();
+        assert!(c.author_reply_resolves);
+    }
+
     #[test]
     fn title_scroll_defaults_to_restart() {
         assert_eq!(

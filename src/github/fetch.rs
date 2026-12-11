@@ -23,6 +23,9 @@ pub const MAX_EXTRA_PAGES: usize = 10;
 
 const REVIEW_FIELDS: &str = "state submittedAt author{__typename login}";
 const THREAD_FIELDS: &str = "isResolved comments(first:1){nodes{author{__typename login}}}";
+/// A thread's latest comment, asked for only when it can resolve the thread:
+/// it doubles the per-thread cost.
+const LAST_COMMENT: &str = " last:comments(last:1){nodes{author{__typename login}}}";
 const COMMENT_FIELDS: &str = "url body createdAt author{__typename login}";
 
 /// One page of search results. GitHub charges by the page size asked for, so
@@ -30,7 +33,7 @@ const COMMENT_FIELDS: &str = "url body createdAt author{__typename login}";
 /// per PR keeps a full page at 4 points (30 cost 9), and a PR with more
 /// fetches the rest a page at a time. Comments are only fetched when a bot
 /// marker needs them.
-fn search_query() -> String {
+fn search_query(thread_fields: &str) -> String {
     format!(
         "query($q:String!,$first:Int!,$after:String,$comments:Boolean!){{rateLimit{{remaining resetAt}} \
          search(query:$q,type:ISSUE,first:$first,after:$after){{\
@@ -40,7 +43,7 @@ fn search_query() -> String {
          author{{login}} repository{{nameWithOwner}} \
          reviewRequests(first:50){{nodes{{requestedReviewer{{__typename ... on User{{login}} ... on Bot{{login}}}}}}}} \
          reviews(first:100){{pageInfo{{hasNextPage endCursor}} nodes{{{REVIEW_FIELDS}}}}} \
-         reviewThreads(first:10){{pageInfo{{hasNextPage endCursor}} nodes{{{THREAD_FIELDS}}}}} \
+         reviewThreads(first:10){{pageInfo{{hasNextPage endCursor}} nodes{{{thread_fields}}}}} \
          comments(first:100) @include(if:$comments){{pageInfo{{hasNextPage endCursor}} nodes{{{COMMENT_FIELDS}}}}}\
          }}}}}}}}"
     )
@@ -65,6 +68,15 @@ pub fn search_string(cfg: &Config) -> String {
         });
     }
     parts.join(" ")
+}
+
+/// What to fetch for each review thread.
+fn thread_fields(cfg: &Config) -> String {
+    if cfg.author_reply_resolves {
+        format!("{THREAD_FIELDS}{LAST_COMMENT}")
+    } else {
+        THREAD_FIELDS.to_string()
+    }
 }
 
 /// Whether a bot marker needs PR comments, which are only fetched then.
@@ -135,6 +147,7 @@ struct RawThreadComment {
 struct RawThread {
     is_resolved: bool,
     comments: Connection<RawThreadComment>,
+    last: Option<Connection<RawThreadComment>>,
 }
 
 #[derive(Deserialize)]
@@ -244,7 +257,11 @@ fn rest<T: DeserializeOwned>(
     Ok(nodes)
 }
 
-fn into_model(api: &dyn Graphql, raw: RawPr) -> Result<PullRequest, GithubError> {
+fn into_model(
+    api: &dyn Graphql,
+    raw: RawPr,
+    thread_fields: &str,
+) -> Result<PullRequest, GithubError> {
     let id = raw.id;
     let reviews = rest(api, &id, "reviews", REVIEW_FIELDS, raw.reviews)?
         .into_iter()
@@ -254,7 +271,7 @@ fn into_model(api: &dyn Graphql, raw: RawPr) -> Result<PullRequest, GithubError>
             author: actor(r.author),
         })
         .collect();
-    let threads = rest(api, &id, "reviewThreads", THREAD_FIELDS, raw.review_threads)?
+    let threads = rest(api, &id, "reviewThreads", thread_fields, raw.review_threads)?
         .into_iter()
         .map(|t| Thread {
             is_resolved: t.is_resolved,
@@ -263,6 +280,10 @@ fn into_model(api: &dyn Graphql, raw: RawPr) -> Result<PullRequest, GithubError>
                 .nodes
                 .into_iter()
                 .next()
+                .and_then(|c| actor(c.author)),
+            last_author: t
+                .last
+                .and_then(|c| c.nodes.into_iter().next())
                 .and_then(|c| actor(c.author)),
         })
         .collect();
@@ -341,7 +362,8 @@ impl Fetcher {
     /// Every open PR the token's user authored in the configured repos.
     pub fn fetch(&mut self, api: &dyn Graphql, cfg: &Config) -> Result<Fetched, GithubError> {
         let q = search_string(cfg);
-        let query = search_query();
+        let threads = thread_fields(cfg);
+        let query = search_query(&threads);
         let comments = needs_comments(cfg);
         let mut first = self
             .expected
@@ -375,7 +397,7 @@ impl Fetcher {
                 let raw: RawPr = decode(node)?;
                 // Results can shift between pages; keep the first copy.
                 if seen.insert(raw.id.clone()) {
-                    prs.push(into_model(api, raw)?);
+                    prs.push(into_model(api, raw, &threads)?);
                 }
             }
             match search.page_info {
@@ -440,7 +462,7 @@ mod tests {
         assert!(!prs[0].is_cross_repository);
         assert_eq!(prs[1].head_ref, "feat/other");
         assert!(prs[1].is_cross_repository);
-        assert!(search_query().contains("headRefName isCrossRepository"));
+        assert!(search_query(THREAD_FIELDS).contains("headRefName isCrossRepository"));
     }
 
     #[test]
@@ -531,12 +553,48 @@ mod tests {
         assert_eq!(api.call(1).1["comments"], true);
     }
 
+    fn replies_cfg() -> Config {
+        Config::from_toml("[reviewers]\nauthor_reply_resolves = true").unwrap()
+    }
+
+    #[test]
+    fn last_thread_comment_is_only_fetched_when_replies_resolve() {
+        let api = FakeApi::ok(&[PAGE, PAGE]);
+        fetch_prs(&api, &cfg(r#"["a/b"]"#)).unwrap();
+        let replies = fetch_prs(&api, &replies_cfg()).unwrap().prs;
+        assert!(!api.call(0).0.contains("comments(last:1)"));
+        assert!(api.call(1).0.contains("last:comments(last:1)"));
+        assert_eq!(
+            replies[0].threads[0].last_author.as_ref().unwrap().login,
+            "calthejuggler"
+        );
+        assert!(replies[0].threads[1].last_author.is_none());
+    }
+
+    #[test]
+    fn later_thread_pages_also_fetch_the_last_comment() {
+        let mut page: serde_json::Value = serde_json::from_str(PAGE).unwrap();
+        page["search"]["nodes"][0]["reviewThreads"]["pageInfo"] =
+            json!({"hasNextPage": true, "endCursor": "t1"});
+        let more = json!({"node": {"reviewThreads": {
+            "pageInfo": {"hasNextPage": false, "endCursor": null},
+            "nodes": [{"isResolved": false,
+                "comments": {"nodes": [{"author": {"__typename": "User", "login": "sam"}}]},
+                "last": {"nodes": [{"author": {"__typename": "User", "login": "calthejuggler"}}]}}]
+        }}});
+        let api = FakeApi::ok(&[&page.to_string(), &more.to_string()]);
+        let prs = fetch_prs(&api, &replies_cfg()).unwrap().prs;
+        assert!(api.call(1).0.contains("last:comments(last:1)"));
+        let t = prs[0].threads.last().unwrap();
+        assert_eq!(t.last_author.as_ref().unwrap().login, "calthejuggler");
+    }
+
     #[test]
     fn search_query_keeps_threads_cheap() {
         // Threads are most of the cost: a full page costs 9 points with 30
         // per PR and 4 with 10 (rateLimit(dryRun:true)). More cost a point
         // a page.
-        assert!(search_query().contains("reviewThreads(first:10)"));
+        assert!(search_query(THREAD_FIELDS).contains("reviewThreads(first:10)"));
         assert_eq!(PAGE_SLACK, 1);
     }
 

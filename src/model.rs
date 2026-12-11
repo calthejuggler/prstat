@@ -32,6 +32,10 @@ pub struct Review {
 pub struct Thread {
     pub is_resolved: bool,
     pub author: Option<Actor>,
+    /// The author of its latest comment. Only fetched with
+    /// `reviewers.author_reply_resolves`; `None` otherwise.
+    #[serde(default)]
+    pub last_author: Option<Actor>,
 }
 
 /// A top-level PR conversation comment.
@@ -136,6 +140,7 @@ pub mod testutil {
         Thread {
             is_resolved: resolved,
             author: login.map(actor),
+            last_author: None,
         }
     }
 
@@ -149,6 +154,7 @@ pub mod testutil {
             api_url: crate::config::DEFAULT_API_URL.into(),
             bot: Some(bot()),
             ignore_reviewers: vec!["coderabbitai".into()],
+            author_reply_resolves: false,
             local: crate::config::LocalConfig::default(),
             hooks: crate::config::HooksConfig::default(),
             title_scroll: crate::config::TitleScroll::default(),

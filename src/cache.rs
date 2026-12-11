@@ -3,8 +3,9 @@
 //!
 //! The raw PRs are stored, not the columns, so most bot setting changes apply
 //! as soon as the board opens. The cache is keyed on where prstat looks
-//! (`repos` and `api_url`) and on whether comments were fetched, which only
-//! happens with a bot marker set; after changing those it is ignored until
+//! (`repos` and `api_url`), on whether comments were fetched, which only
+//! happens with a bot marker set, and on whether threads' last comments were
+//! (`reviewers.author_reply_resolves`); after changing those it is ignored until
 //! the next fetch replaces it. It holds PR titles and comment text, so it is
 //! written readable by the user only.
 
@@ -66,7 +67,12 @@ pub fn cache_key(cfg: &Config) -> String {
     } else {
         ""
     };
-    format!("{} {}{comments}", cfg.api_url, repos.join(","))
+    let replies = if cfg.author_reply_resolves {
+        " +replies"
+    } else {
+        ""
+    };
+    format!("{} {}{comments}{replies}", cfg.api_url, repos.join(","))
 }
 
 /// The cached snapshot for `key`, or `None` if there is no usable one.
@@ -204,5 +210,13 @@ mod tests {
         let plain = Config::from_toml("[bot]\nlogin = \"x\"").unwrap();
         let marked = Config::from_toml("[bot]\nlogin = \"x\"\nquestion_marker = \"q\"").unwrap();
         assert_ne!(cache_key(&plain), cache_key(&marked));
+    }
+
+    #[test]
+    fn key_changes_when_last_replies_start_being_fetched() {
+        // A cache saved without them would show answered threads as open.
+        let plain = Config::default();
+        let replies = Config::from_toml("[reviewers]\nauthor_reply_resolves = true").unwrap();
+        assert_ne!(cache_key(&plain), cache_key(&replies));
     }
 }
