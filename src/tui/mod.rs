@@ -12,6 +12,7 @@ use crate::hooks::{Markers, attach_env, repos_env, run_attach, run_status};
 use crate::list::{Card, cards};
 use crate::model::PullRequest;
 use crate::run::{Run, System};
+use crate::state::{self, Cursor};
 use app::{Action, App};
 use base64::Engine;
 use chrono::{DateTime, Local, TimeDelta, Utc};
@@ -301,6 +302,10 @@ pub fn run(cfg: Config, client: Client) -> std::io::Result<()> {
         .as_ref()
         .map_or_else(Fetcher::default, |c| Fetcher::expecting(c.prs.len() as u64));
     let mut app = App::new(&cfg);
+    let state_file = state::default_path();
+    if let Some(saved) = state_file.as_deref().and_then(state::load) {
+        app.restore(saved);
+    }
     if let Some(snap) = cached {
         app.on_cached(cards(snap.prs, &cfg), snap.fetched_at.with_timezone(&Local));
     }
@@ -355,10 +360,23 @@ pub fn run(cfg: Config, client: Client) -> std::io::Result<()> {
         &req_tx,
         &ev_rx,
         &sessions,
+        state_file.as_deref(),
     );
     let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableFocusChange);
     ratatui::restore();
     result
+}
+
+/// Saves the board's cursor to `path` when it differs from `written`, the
+/// last one saved.
+fn remember(app: &App, path: Option<&Path>, written: &mut Option<Cursor>) {
+    let (Some(path), Some(cursor)) = (path, app.cursor()) else {
+        return;
+    };
+    if written.as_ref() != Some(&cursor) {
+        let _ = state::save(path, &cursor);
+        *written = Some(cursor);
+    }
 }
 
 /// The event loop's handle on the session thread.
@@ -388,11 +406,16 @@ fn event_loop(
     req_tx: &Sender<Request>,
     ev_rx: &Receiver<Event>,
     sessions: &Sessions,
+    state_file: Option<&Path>,
 ) -> std::io::Result<()> {
     let mut dirty = true;
+    let mut written = None;
     let mut last_draw = Instant::now();
     loop {
         app.loading = sched.busy();
+        if dirty {
+            remember(app, state_file, &mut written);
+        }
         if dirty || last_draw.elapsed() >= IDLE_REDRAW {
             terminal.draw(|f| view::render(app, f, Utc::now()))?;
             dirty = false;
@@ -469,6 +492,37 @@ mod tests {
     use crate::github::testutil::FakeApi;
     use crate::model::testutil::{cfg, pr};
     use serde_json::json;
+
+    #[test]
+    fn remember_saves_the_cursor_only_when_it_changes() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir()
+            .join(format!("prstat-remember-test-{nanos}"))
+            .join("state.json");
+        let mut app = App::new(&cfg());
+        let mut written = None;
+        remember(&app, Some(&path), &mut written);
+        assert!(!path.exists(), "nothing selected, nothing written");
+        app.on_loaded(
+            Ok(vec![crate::list::testutil::card(
+                1,
+                "One",
+                crate::classify::Column::SelfReview,
+                vec![],
+            )]),
+            Local::now(),
+        );
+        remember(&app, Some(&path), &mut written);
+        assert!(app.cursor().is_some());
+        assert_eq!(state::load(&path), app.cursor());
+        assert_eq!(written, app.cursor());
+        std::fs::remove_file(&path).unwrap();
+        remember(&app, Some(&path), &mut written);
+        assert!(!path.exists(), "unchanged cursor isn't written again");
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 

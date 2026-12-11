@@ -258,6 +258,11 @@ adding the first bot marker, makes it ignore the old cache until the next
 refresh replaces it. `prstat list` uses the cache only to size its request and
 always prints fresh data. Deleting the file is always safe.
 
+The board also remembers which card was selected, in
+`$XDG_STATE_HOME/prstat/state.json` (usually `~/.local/state/prstat/state.json`),
+and opens on it next time. If that PR has gone, it opens at the same place in
+the same column. Deleting this file is safe too.
+
 ## Rate limits
 
 GitHub gives each token 5,000 GraphQL points an hour, shared with `gh` and
