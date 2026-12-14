@@ -434,7 +434,6 @@ fn run_command_request(
     cmd: usize,
     pr: Box<PullRequest>,
     choices: Vec<ChoiceConfig>,
-    local: &LocalConfig,
     sessions: &Sessions,
 ) {
     let command = &app.commands[cmd];
@@ -442,7 +441,7 @@ fn run_command_request(
         cmd,
         pr_id: pr.id.clone(),
         run: command.run.clone(),
-        env: command_env(&pr, local, &command.name, &choices),
+        env: command_env(&pr, &sessions.local, &command.name, &choices),
     };
     app.message = Some(format!("{} #{}…", command.name, pr.number));
     app.running.insert((cmd, pr.id.clone()));
@@ -501,7 +500,7 @@ fn event_loop(
                     Action::MakeReady(pr) => request = Some(Request::MakeReady(pr)),
                     Action::Attach(pr) => attach(app, pr, sessions),
                     Action::RunCommand { cmd, pr, choices } => {
-                        run_command_request(app, cmd, pr, choices, &sessions.local, sessions)
+                        run_command_request(app, cmd, pr, choices, sessions)
                     }
                 },
                 TermEvent::FocusGained => sched.focus(true),
@@ -696,14 +695,7 @@ mod tests {
             run: "my-script".into(),
             choices: Vec::new(),
         }];
-        run_command_request(
-            &mut app,
-            0,
-            Box::new(pr()),
-            Vec::new(),
-            &LocalConfig::default(),
-            &sessions,
-        );
+        run_command_request(&mut app, 0, Box::new(pr()), Vec::new(), &sessions);
         assert!(app.running.contains(&(0, pr().id)));
         assert_eq!(app.message.as_deref(), Some("Loop #1…"));
         let Ok(SessionRequest::Command {
