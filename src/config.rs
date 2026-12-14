@@ -224,6 +224,19 @@ fn parse_choices(command: &str, raw: Vec<RawChoice>) -> Result<Vec<ChoiceConfig>
                 "[[commands]] {command:?}: a choice's name is empty"
             ));
         }
+        let broken = |t: &str| t.contains(['\t', '\n', '\r']);
+        if broken(&c.name) {
+            return Err(format!(
+                "[[commands]] {command:?}: choice {:?} name has a tab or newline",
+                c.name
+            ));
+        }
+        if c.description.as_deref().is_some_and(broken) {
+            return Err(format!(
+                "[[commands]] {command:?}: choice {:?} description has a tab or newline",
+                c.name
+            ));
+        }
         if choices.iter().any(|seen| seen.name == c.name) {
             return Err(format!(
                 "[[commands]] {command:?}: choice {:?} appears twice",
@@ -813,8 +826,8 @@ ignore = ["coderabbitai"]
     #[test]
     fn commands_parse() {
         let c = Config::from_toml(
-            "[[commands]]\nkey = \"v\"\nname = \"Review loop\"\nrun = \"x\"\n\
-             [[commands.choices]]\nname = \"code\"\ncount = 2\ndescription = \"Code review\"\n\
+            "[[commands]]\nkey = \"v\"\nname = \"Checklist\"\nrun = \"x\"\n\
+             [[commands.choices]]\nname = \"code\"\ncount = 2\ndescription = \"Lint\"\n\
              [[commands.choices]]\nname = \"perf\"\nenabled = false\n",
         )
         .unwrap();
@@ -822,13 +835,13 @@ ignore = ["coderabbitai"]
             c.commands,
             vec![CommandConfig {
                 key: 'v',
-                name: "Review loop".into(),
+                name: "Checklist".into(),
                 run: "x".into(),
                 choices: vec![
                     ChoiceConfig {
                         name: "code".into(),
                         count: 2,
-                        description: Some("Code review".into()),
+                        description: Some("Lint".into()),
                         enabled: true,
                     },
                     ChoiceConfig {
@@ -903,6 +916,23 @@ ignore = ["coderabbitai"]
                     "{base}[[commands.choices]]\nname = \"c\"\ncount = {count}"
                 )),
                 "[[commands]] \"N\": choice \"c\" count must be 1-99"
+            );
+        }
+        for bad in ["a\\tb", "a\\nb", "a\\rb"] {
+            assert_eq!(
+                command_err(&format!("{base}[[commands.choices]]\nname = \"{bad}\"")),
+                format!(
+                    "[[commands]] \"N\": choice {:?} name has a tab or newline",
+                    bad.replace("\\t", "\t")
+                        .replace("\\n", "\n")
+                        .replace("\\r", "\r")
+                )
+            );
+            assert_eq!(
+                command_err(&format!(
+                    "{base}[[commands.choices]]\nname = \"c\"\ndescription = \"{bad}\""
+                )),
+                "[[commands]] \"N\": choice \"c\" description has a tab or newline"
             );
         }
         assert!(Config::from_toml(&format!("{base}extra = 1")).is_err());
