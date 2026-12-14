@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.10](https://github.com/calthejuggler/prstat/compare/v0.2.9...v0.2.10) - 2026-12-14
+
+### Added
+
+- *(config)* read the GitHub token from token_file or token_command
+
+### Fixed
+
+- *(nix)* bind the tmux popup to the profile's prstat
+
+### Other
+
+- *(run)* give the quick-commands check room on slow runners
+- update todos
+- fetch the new tag before moving the release branch to it
+
 ## [0.2.9](https://github.com/calthejuggler/prstat/compare/v0.2.8...v0.2.9) - 2026-12-11
 
 ### Added
