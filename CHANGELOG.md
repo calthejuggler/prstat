@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.11](https://github.com/calthejuggler/prstat/compare/v0.2.10...v0.2.11) - 2026-12-14
+
+### Added
+
+- *(tmux)* send a filled-in template to the PR's pane
+- *(tui)* run custom commands for the selected PR
+- *(tui)* add a picker and keys for custom commands
+- *(hooks)* build the environment for custom commands
+- *(config)* add [[commands]] with optional choices
+
+### Fixed
+
+- *(config)* reject tabs and newlines in choice names and descriptions
+- *(tmux)* write the send scratch file privately and skip more shells
+
+### Other
+
+- *(readme)* spell out the command picker keys and choice text rules
+- *(tui)* take the local config from sessions when running a command
+
 ## [0.2.10](https://github.com/calthejuggler/prstat/compare/v0.2.9...v0.2.10) - 2026-12-14
 
 ### Added

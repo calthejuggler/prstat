@@ -1,6 +1,6 @@
 [package]
 name = "prstat"
-version = "0.2.10"
+version = "0.2.11"
 edition = "2024"
 # let-chains in edition 2024
 rust-version = "1.88"
