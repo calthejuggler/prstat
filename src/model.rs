@@ -157,6 +157,7 @@ pub mod testutil {
             author_reply_resolves: false,
             local: crate::config::LocalConfig::default(),
             hooks: crate::config::HooksConfig::default(),
+            commands: Vec::new(),
             title_scroll: crate::config::TitleScroll::default(),
             token: None,
             warnings: Vec::new(),

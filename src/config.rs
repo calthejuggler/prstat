@@ -42,6 +42,7 @@ pub struct Config {
     pub author_reply_resolves: bool,
     pub local: LocalConfig,
     pub hooks: HooksConfig,
+    pub commands: Vec<CommandConfig>,
     /// How the selected card shows a title too long to fit.
     pub title_scroll: TitleScroll,
     pub token: Option<TokenSource>,
@@ -77,6 +78,26 @@ pub struct HooksConfig {
     pub status: Option<String>,
 }
 
+pub const BUILTIN_KEYS: &[char] = &[
+    'h', 'j', 'k', 'l', 'g', 'G', 'o', 'y', 'r', 'R', 'a', '?', 'q',
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandConfig {
+    pub key: char,
+    pub name: String,
+    pub run: String,
+    pub choices: Vec<ChoiceConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChoiceConfig {
+    pub name: String,
+    pub count: u8,
+    pub description: Option<String>,
+    pub enabled: bool,
+}
+
 /// `[local]`: where your clones live, for hooks.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LocalConfig {
@@ -103,6 +124,7 @@ impl Default for Config {
             author_reply_resolves: false,
             local: LocalConfig::default(),
             hooks: HooksConfig::default(),
+            commands: Vec::new(),
             title_scroll: TitleScroll::default(),
             token: None,
             warnings: Vec::new(),
@@ -147,6 +169,7 @@ struct RawConfig {
     reviewers: Option<RawReviewers>,
     local: Option<RawLocal>,
     hooks: Option<RawHooks>,
+    commands: Option<Vec<RawCommand>>,
     title_scroll: Option<TitleScroll>,
     token_file: Option<String>,
     token_command: Option<String>,
@@ -172,6 +195,103 @@ fn parse_hooks(raw: Option<RawHooks>) -> Result<HooksConfig, String> {
         attach: raw.attach,
         status: raw.status,
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCommand {
+    key: String,
+    name: String,
+    run: String,
+    #[serde(default)]
+    choices: Vec<RawChoice>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawChoice {
+    name: String,
+    count: Option<i64>,
+    description: Option<String>,
+    enabled: Option<bool>,
+}
+
+fn parse_choices(command: &str, raw: Vec<RawChoice>) -> Result<Vec<ChoiceConfig>, String> {
+    let mut choices: Vec<ChoiceConfig> = Vec::new();
+    for c in raw {
+        if c.name.trim().is_empty() {
+            return Err(format!(
+                "[[commands]] {command:?}: a choice's name is empty"
+            ));
+        }
+        if choices.iter().any(|seen| seen.name == c.name) {
+            return Err(format!(
+                "[[commands]] {command:?}: choice {:?} appears twice",
+                c.name
+            ));
+        }
+        let count = match c.count {
+            None => 1,
+            Some(n) => u8::try_from(n)
+                .ok()
+                .filter(|n| (1..=99).contains(n))
+                .ok_or_else(|| {
+                    format!(
+                        "[[commands]] {command:?}: choice {:?} count must be 1-99",
+                        c.name
+                    )
+                })?,
+        };
+        choices.push(ChoiceConfig {
+            name: c.name,
+            count,
+            description: c.description,
+            enabled: c.enabled.unwrap_or(true),
+        });
+    }
+    Ok(choices)
+}
+
+fn parse_commands(raw: Option<Vec<RawCommand>>) -> Result<Vec<CommandConfig>, String> {
+    let mut commands: Vec<CommandConfig> = Vec::new();
+    for c in raw.unwrap_or_default() {
+        if c.name.trim().is_empty() {
+            return Err("[[commands]] name is empty".into());
+        }
+        let mut chars = c.key.chars();
+        let key = match (chars.next(), chars.next()) {
+            (Some(k), None) => k,
+            _ => {
+                return Err(format!(
+                    "[[commands]] {:?}: key must be one character",
+                    c.name
+                ));
+            }
+        };
+        if BUILTIN_KEYS.contains(&key) {
+            return Err(format!(
+                "[[commands]] {:?}: key {:?} is a built-in key",
+                c.name, c.key
+            ));
+        }
+        if let Some(other) = commands.iter().find(|o| o.key == key) {
+            return Err(format!(
+                "[[commands]] {:?}: key {:?} is already used by {:?}",
+                c.name, c.key, other.name
+            ));
+        }
+        if c.run.trim().is_empty() {
+            return Err(format!("[[commands]] {:?}: run is empty", c.name));
+        }
+        let choices = parse_choices(&c.name, c.choices)?;
+        commands.push(CommandConfig {
+            key,
+            name: c.name,
+            run: c.run,
+            choices,
+        });
+    }
+    Ok(commands)
 }
 
 fn parse_token(
@@ -371,6 +491,7 @@ impl Config {
         }
         let (local, warnings) = parse_local(raw.local, home)?;
         let hooks = parse_hooks(raw.hooks)?;
+        let commands = parse_commands(raw.commands)?;
         let token = parse_token(raw.token_file, raw.token_command, home)?;
         let bot = raw.bot.map(|b| BotConfig {
             name: b.name.unwrap_or_else(|| b.login.clone()),
@@ -391,6 +512,7 @@ impl Config {
             ignore_reviewers: raw.reviewers.map(|r| r.ignore).unwrap_or_default(),
             local,
             hooks,
+            commands,
             title_scroll: raw.title_scroll.unwrap_or_default(),
             token,
             warnings,
@@ -686,6 +808,110 @@ ignore = ["coderabbitai"]
         assert_eq!(c.hooks.attach.as_deref(), Some("a"));
         assert_eq!(c.hooks.status.as_deref(), Some("s"));
         assert_eq!(Config::from_toml("").unwrap().hooks, HooksConfig::default());
+    }
+
+    #[test]
+    fn commands_parse() {
+        let c = Config::from_toml(
+            "[[commands]]\nkey = \"v\"\nname = \"Review loop\"\nrun = \"x\"\n\
+             [[commands.choices]]\nname = \"code\"\ncount = 2\ndescription = \"Code review\"\n\
+             [[commands.choices]]\nname = \"perf\"\nenabled = false\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.commands,
+            vec![CommandConfig {
+                key: 'v',
+                name: "Review loop".into(),
+                run: "x".into(),
+                choices: vec![
+                    ChoiceConfig {
+                        name: "code".into(),
+                        count: 2,
+                        description: Some("Code review".into()),
+                        enabled: true,
+                    },
+                    ChoiceConfig {
+                        name: "perf".into(),
+                        count: 1,
+                        description: None,
+                        enabled: false,
+                    },
+                ],
+            }]
+        );
+        assert!(Config::from_toml("").unwrap().commands.is_empty());
+    }
+
+    fn command_err(body: &str) -> String {
+        Config::from_toml(body).unwrap_err()
+    }
+
+    #[test]
+    fn command_key_rules() {
+        let with =
+            |key: &str| format!("[[commands]]\nkey = \"{key}\"\nname = \"Loop\"\nrun = \"x\"");
+        assert!(Config::from_toml(&with("A")).is_ok());
+        assert!(Config::from_toml(&with("é")).is_ok());
+        assert_eq!(
+            command_err(&with("a")),
+            "[[commands]] \"Loop\": key \"a\" is a built-in key"
+        );
+        assert_eq!(
+            command_err(&with("ab")),
+            "[[commands]] \"Loop\": key must be one character"
+        );
+        assert_eq!(
+            command_err(&with("")),
+            "[[commands]] \"Loop\": key must be one character"
+        );
+        let dup = format!(
+            "{}\n[[commands]]\nkey = \"v\"\nname = \"Other\"\nrun = \"y\"",
+            with("v")
+        );
+        assert_eq!(
+            command_err(&dup),
+            "[[commands]] \"Other\": key \"v\" is already used by \"Loop\""
+        );
+    }
+
+    #[test]
+    fn command_field_rules() {
+        let head = "[[commands]]\nkey = \"v\"\n";
+        assert_eq!(
+            command_err(&format!("{head}name = \" \"\nrun = \"x\"")),
+            "[[commands]] name is empty"
+        );
+        assert_eq!(
+            command_err(&format!("{head}name = \"N\"\nrun = \" \"")),
+            "[[commands]] \"N\": run is empty"
+        );
+        let base = format!("{head}name = \"N\"\nrun = \"x\"\n");
+        assert_eq!(
+            command_err(&format!("{base}[[commands.choices]]\nname = \"\"")),
+            "[[commands]] \"N\": a choice's name is empty"
+        );
+        assert_eq!(
+            command_err(&format!(
+                "{base}[[commands.choices]]\nname = \"c\"\n[[commands.choices]]\nname = \"c\""
+            )),
+            "[[commands]] \"N\": choice \"c\" appears twice"
+        );
+        for count in ["0", "100", "-1"] {
+            assert_eq!(
+                command_err(&format!(
+                    "{base}[[commands.choices]]\nname = \"c\"\ncount = {count}"
+                )),
+                "[[commands]] \"N\": choice \"c\" count must be 1-99"
+            );
+        }
+        assert!(Config::from_toml(&format!("{base}extra = 1")).is_err());
+        assert!(
+            Config::from_toml(&format!(
+                "{base}[[commands.choices]]\nname = \"c\"\nextra = 1"
+            ))
+            .is_err()
+        );
     }
 
     #[test]
