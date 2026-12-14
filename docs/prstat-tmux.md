@@ -16,6 +16,12 @@ repos = { "my-org/api" = "~/code/api" }
 [hooks]
 attach = "prstat-tmux attach"
 status = "prstat-tmux status"
+
+# Optional: a key that types a prompt into the PR's pane (see "send" below).
+[[commands]]
+key = "v"
+name = "Review loop"
+run = "prstat-tmux send --file ~/.config/prstat/review-loop.md"
 ```
 
 With Home Manager:
@@ -68,3 +74,65 @@ session already has that name.
 git runs without prompting: a fetch that needs a password or an unknown ssh
 host key fails with git's message instead of asking, and any git or tmux
 command still running after 60 seconds is stopped.
+
+## send
+
+```
+prstat-tmux send (--file PATH | --text TEXT) [--no-submit]
+```
+
+Types a filled-in template into the PR's live tmux pane and presses Enter, for
+use as a [command](../README.md#commands). `~` at the start of `--file` means
+your home directory. `--no-submit` pastes the text without pressing Enter.
+
+```toml
+[[commands]]
+key = "v"                     # one character
+name = "Review loop"          # shown in the picker title, help and status line
+run = "prstat-tmux send --file ~/.config/prstat/review-loop.md"
+
+[[commands.choices]]
+name = "code-review"
+count = 2                     # starting count, 1-99; default 1
+description = "general correctness review"   # optional
+# enabled = false             # optional: start switched off; default true
+
+[[commands.choices]]
+name = "test-review"
+description = "are tests comprehensive and not vacuous (no 1 == 1, no testing that dependencies work)"
+```
+
+| Placeholder | Value |
+| --- | --- |
+| `{repo}` | `owner/name` |
+| `{number}` | the PR number |
+| `{branch}` | the PR's branch |
+| `{url}` | the PR's URL |
+| `{choices}` | the choices switched on in the picker, one per line |
+
+Values are not quoted. Any other `{…}`, such as JSON or code in the template,
+is left as it is. `{choices}` gives one line per choice, in config order:
+
+```
+- 2 × code-review: general correctness review
+- 1 × test-review
+```
+
+A choice without a description has no `: …` part, and with every choice
+switched off `{choices}` is empty.
+
+Which pane it types into:
+
+- It finds the PR's pane the same way `attach` does. With no pane in a
+  checkout of the branch it fails with `no tmux pane for owner/name#7; press
+  a first`: it never starts a session. It doesn't send to PRs from forks.
+- It never types into a shell (`sh`, `bash`, `zsh`, `fish`, `dash`, `nu`), so
+  Enter can't run the text as shell commands. If that pane is a shell, it uses
+  the one other pane in the session that isn't. It fails if every pane is a
+  shell, or if more than one isn't and it can't tell which you mean; focus the
+  pane to send to and try again.
+
+The text goes in as one bracketed paste, so its newlines don't submit it
+early. Enter follows a short pause so that the program in the pane has taken
+the paste in. On success the status line shows `sent to <session>`; your tmux
+client stays where it is.

@@ -3,6 +3,7 @@
 
 pub mod name;
 pub mod scan;
+pub mod send;
 pub mod start;
 pub mod template;
 

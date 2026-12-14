@@ -9,6 +9,7 @@
 use clap::{Parser, Subcommand};
 use prstat::run::{Run, System};
 use prstat::tmux::scan::scan;
+use prstat::tmux::send::{parse_choices, render, send};
 use prstat::tmux::template::{KEYS, check};
 use prstat::tmux::{Settings, Target, attach, in_popup, repos_from_env, status_lines};
 use std::io::Write;
@@ -41,6 +42,22 @@ enum Command {
         /// A new session's name
         #[arg(long, default_value = "{name}")]
         session_name: String,
+    },
+    #[command(
+        about = "Type a filled-in template into the PR's live tmux pane, then press Enter. Placeholders: {repo} {number} {branch} {url} {choices}"
+    )]
+    Send {
+        #[arg(
+            long,
+            conflicts_with = "text",
+            required_unless_present = "text",
+            help = "Read the template from this file"
+        )]
+        file: Option<String>,
+        #[arg(long, help = "The template itself")]
+        text: Option<String>,
+        #[arg(long, help = "Paste without pressing Enter")]
+        no_submit: bool,
     },
 }
 
@@ -96,6 +113,29 @@ fn run(command: Command, sys: &dyn Run) -> Result<(), String> {
             {
                 let _ = sys.run("tmux", &["display-popup", "-C", "-c", client], None);
             }
+        }
+        Command::Send {
+            file,
+            text,
+            no_submit,
+        } => {
+            let template = match (file, text) {
+                (Some(path), _) => {
+                    let path = expand_home(&path);
+                    std::fs::read_to_string(&path).map_err(|e| format!("can't read {path}: {e}"))?
+                }
+                (None, Some(text)) => text,
+                (None, None) => return Err("give --file or --text".into()),
+            };
+            let target = Target::from_env(|k| std::env::var(k).ok())?;
+            let var = |k: &str| std::env::var(k).unwrap_or_default();
+            let repos = repos_from_env(&var("PRSTAT_REPOS"));
+            let choices = parse_choices(&var("PRSTAT_CHOICES"));
+            let text = render(&template, &target, &var("PRSTAT_URL"), &choices);
+            let scratch =
+                std::env::temp_dir().join(format!("prstat-send-{}.txt", std::process::id()));
+            let message = send(sys, &target, &repos, &text, !no_submit, &scratch)?;
+            writeln!(out, "{message}").map_err(|e| e.to_string())?;
         }
     }
     Ok(())
