@@ -235,6 +235,7 @@ than the PR's current head.
 | `a` | Run the attach hook for the PR (see [Hooks](#hooks)) |
 | `r` | Mark ready and request the bot (asks first: Enter confirms, any other key cancels) |
 | `y` | Copy the PR URL |
+| your `[[commands]]` keys | Run that command for the PR (see [Commands](#commands)) |
 | `R` | Refresh now |
 | `?` | Help (any key closes it) |
 | `q` `ctrl-c` | Quit |
@@ -291,6 +292,56 @@ the status line says so once. It is stopped after 10 seconds.
 For a ready-made setup that gives each PR a git worktree and a terminal
 session, see [prstat-tmux](docs/prstat-tmux.md), which is installed with
 prstat.
+
+## Commands
+
+A command is a key that runs a shell command for the selected PR. It can
+first open a picker of named choices, each with a count.
+
+```toml
+[[commands]]
+key = "v"                     # one character
+name = "Checklist"            # shown in the picker title, help and status line
+run = "my-script"
+
+[[commands.choices]]
+name = "lint"
+count = 2                     # starting count, 1-99; default 1
+description = "style and lint fixes"   # optional
+# enabled = false             # optional: start switched off; default true
+
+[[commands.choices]]
+name = "docs"
+description = "update the docs to match"
+```
+
+prstat won't start if:
+
+- `key` isn't exactly one character, or clashes with a built-in key
+  (`h j k l g G o y r R a ? q`) or another command's key.
+- `name` or `run` is empty.
+- A choice `name` is empty or repeated within its command.
+- `count` is below 1 or above 99.
+
+A command with no choices runs at once. Otherwise its key opens a picker:
+`j` `k` or the arrows move, space switches a choice on or off, `+` `l` `→`
+raise its count and `-` `h` `←` lower it, Enter runs the command, and Esc or
+`q` cancels. Counts and on/off start from the config each time.
+
+The command is run with `sh -c` and gets the same variables as the attach
+hook, plus:
+
+| Variable | Value |
+| --- | --- |
+| `PRSTAT_COMMAND` | the command's `name` |
+| `PRSTAT_CHOICES` | one `count<TAB>name<TAB>description` line per choice that is on, in config order; empty if none are |
+
+The status line reads `name #number…` while it runs, and pressing its key on
+the same PR does nothing until it finishes. Its result goes on the status line
+as the attach hook's does, and it is stopped after 60 seconds.
+
+To type text into a PR's tmux pane, see
+[`prstat-tmux send`](docs/prstat-tmux.md#send).
 
 ## Cache
 

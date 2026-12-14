@@ -6,9 +6,11 @@ pub mod view;
 
 use crate::cache;
 use crate::config::Config;
-use crate::config::{HooksConfig, LocalConfig};
+use crate::config::{ChoiceConfig, HooksConfig, LocalConfig};
 use crate::github::{Client, Done, Fetcher, GithubError, Graphql, make_ready};
-use crate::hooks::{Markers, attach_env, repos_env, run_attach, run_status};
+use crate::hooks::{
+    Markers, attach_env, command_env, repos_env, run_attach, run_command, run_status,
+};
 use crate::list::{Card, cards};
 use crate::model::PullRequest;
 use crate::run::{Run, System};
@@ -123,6 +125,11 @@ pub enum Event {
         pr_id: String,
         result: Result<String, String>,
     },
+    CommandDone {
+        cmd: usize,
+        pr_id: String,
+        result: Result<String, String>,
+    },
 }
 
 /// Work for the session thread.
@@ -130,6 +137,12 @@ pub enum Event {
 pub enum SessionRequest {
     /// Run the attach hook for this PR.
     Hook(Box<PullRequest>),
+    Command {
+        cmd: usize,
+        pr_id: String,
+        run: String,
+        env: Vec<(String, String)>,
+    },
 }
 
 /// How often the status hook runs.
@@ -157,21 +170,36 @@ fn session_worker(ctx: &SessionCtx, rx: &Receiver<SessionRequest>, tx: &Sender<E
             let tx = tx.clone();
             s.spawn(move || status_loop(ctx, cmd, &kicked, &tx));
         }
-        while let Ok(SessionRequest::Hook(pr)) = rx.recv() {
-            let result = match &ctx.hooks.attach {
-                Some(cmd) => run_attach(ctx.run, cmd, &attach_env(&pr, ctx.local)),
-                None => Err("no attach hook configured".into()),
-            };
-            if tx
-                .send(Event::Started {
-                    pr_id: pr.id.clone(),
-                    result,
-                })
-                .is_err()
-            {
-                break;
+        while let Ok(req) = rx.recv() {
+            match req {
+                SessionRequest::Hook(pr) => {
+                    let result = match &ctx.hooks.attach {
+                        Some(cmd) => run_attach(ctx.run, cmd, &attach_env(&pr, ctx.local)),
+                        None => Err("no attach hook configured".into()),
+                    };
+                    if tx
+                        .send(Event::Started {
+                            pr_id: pr.id.clone(),
+                            result,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let _ = kick.send(());
+                }
+                SessionRequest::Command {
+                    cmd,
+                    pr_id,
+                    run,
+                    env,
+                } => {
+                    let result = run_command(ctx.run, &run, &env);
+                    if tx.send(Event::CommandDone { cmd, pr_id, result }).is_err() {
+                        break;
+                    }
+                }
             }
-            let _ = kick.send(());
         }
         // Dropping `kick` ends the status loop.
         drop(kick);
@@ -352,6 +380,7 @@ pub fn run(cfg: Config, client: Client) -> std::io::Result<()> {
     let sessions = Sessions {
         tx: session_tx,
         hook: cfg.hooks.attach.is_some(),
+        local: cfg.local.clone(),
     };
     let result = event_loop(
         &mut terminal,
@@ -384,6 +413,7 @@ struct Sessions {
     tx: Sender<SessionRequest>,
     /// There is an attach hook.
     hook: bool,
+    local: LocalConfig,
 }
 
 /// `a`: ask the session thread to run the attach hook for `pr`.
@@ -395,6 +425,28 @@ fn attach(app: &mut App, pr: Box<PullRequest>, sessions: &Sessions) {
     app.message = Some(format!("attaching #{}…", pr.number));
     app.starting.insert(pr.id.clone());
     if sessions.tx.send(SessionRequest::Hook(pr)).is_err() {
+        app.action_error = Some("the session thread stopped; restart prstat".into());
+    }
+}
+
+fn run_command_request(
+    app: &mut App,
+    cmd: usize,
+    pr: Box<PullRequest>,
+    choices: Vec<ChoiceConfig>,
+    local: &LocalConfig,
+    sessions: &Sessions,
+) {
+    let command = &app.commands[cmd];
+    let req = SessionRequest::Command {
+        cmd,
+        pr_id: pr.id.clone(),
+        run: command.run.clone(),
+        env: command_env(&pr, local, &command.name, &choices),
+    };
+    app.message = Some(format!("{} #{}…", command.name, pr.number));
+    app.running.insert((cmd, pr.id.clone()));
+    if sessions.tx.send(req).is_err() {
         app.action_error = Some("the session thread stopped; restart prstat".into());
     }
 }
@@ -448,7 +500,9 @@ fn event_loop(
                     Action::Refresh => request = Some(Request::Refresh),
                     Action::MakeReady(pr) => request = Some(Request::MakeReady(pr)),
                     Action::Attach(pr) => attach(app, pr, sessions),
-                    Action::RunCommand { .. } => {}
+                    Action::RunCommand { cmd, pr, choices } => {
+                        run_command_request(app, cmd, pr, choices, &sessions.local, sessions)
+                    }
                 },
                 TermEvent::FocusGained => sched.focus(true),
                 TermEvent::FocusLost => sched.focus(false),
@@ -474,6 +528,9 @@ fn event_loop(
                 Event::Markers(m) => app.on_markers(m),
                 Event::StatusFailed(e) => app.action_error = Some(format!("status hook: {e}")),
                 Event::Started { pr_id, result } => app.on_started(&pr_id, result),
+                Event::CommandDone { cmd, pr_id, result } => {
+                    app.on_command_done(cmd, &pr_id, result)
+                }
             }
         }
 
@@ -590,12 +647,76 @@ mod tests {
     #[test]
     fn a_runs_the_attach_hook() {
         let (tx, rx) = mpsc::channel();
-        let sessions = Sessions { tx, hook: true };
+        let sessions = Sessions {
+            tx,
+            hook: true,
+            local: LocalConfig::default(),
+        };
         let mut app = App::new(&cfg());
         attach(&mut app, Box::new(pr()), &sessions);
         assert!(matches!(rx.try_recv(), Ok(SessionRequest::Hook(_))));
         assert_eq!(app.message.as_deref(), Some("attaching #1…"));
         assert!(app.starting.contains(&pr().id));
+    }
+
+    #[test]
+    fn session_thread_runs_commands() {
+        let f = crate::run::Fake::default().ok(&sh("go"), "ok\n");
+        let evs = run_sessions(
+            &f,
+            HooksConfig::default(),
+            vec![SessionRequest::Command {
+                cmd: 2,
+                pr_id: "id".into(),
+                run: "go".into(),
+                env: vec![("K".into(), "V".into())],
+            }],
+            Duration::from_millis(30),
+        );
+        assert!(
+            evs.iter().any(|e| matches!(e,
+                Event::CommandDone { cmd: 2, pr_id, result: Ok(m) } if pr_id == "id" && m == "ok")),
+            "{evs:?}"
+        );
+        assert!(f.envs()[0].contains(&("K".into(), "V".into())));
+    }
+
+    #[test]
+    fn command_request_marks_running() {
+        let (tx, rx) = mpsc::channel();
+        let sessions = Sessions {
+            tx,
+            hook: false,
+            local: LocalConfig::default(),
+        };
+        let mut app = App::new(&cfg());
+        app.commands = vec![crate::config::CommandConfig {
+            key: 'v',
+            name: "Loop".into(),
+            run: "my-script".into(),
+            choices: Vec::new(),
+        }];
+        run_command_request(
+            &mut app,
+            0,
+            Box::new(pr()),
+            Vec::new(),
+            &LocalConfig::default(),
+            &sessions,
+        );
+        assert!(app.running.contains(&(0, pr().id)));
+        assert_eq!(app.message.as_deref(), Some("Loop #1…"));
+        let Ok(SessionRequest::Command {
+            cmd,
+            pr_id,
+            run,
+            env,
+        }) = rx.try_recv()
+        else {
+            panic!("no command request");
+        };
+        assert_eq!((cmd, pr_id, run.as_str()), (0, pr().id, "my-script"));
+        assert!(env.contains(&("PRSTAT_COMMAND".into(), "Loop".into())));
     }
 
     #[test]
@@ -726,7 +847,11 @@ mod tests {
     #[test]
     fn a_without_an_attach_hook_says_so() {
         let (tx, rx) = mpsc::channel();
-        let sessions = Sessions { tx, hook: false };
+        let sessions = Sessions {
+            tx,
+            hook: false,
+            local: LocalConfig::default(),
+        };
         let mut app = App::new(&cfg());
         attach(&mut app, Box::new(pr()), &sessions);
         assert!(rx.try_recv().is_err());
