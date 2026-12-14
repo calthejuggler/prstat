@@ -1,7 +1,7 @@
 //! The `attach` and `status` hooks: the commands' environment, and reading
 //! what they print.
 
-use crate::config::LocalConfig;
+use crate::config::{ChoiceConfig, LocalConfig};
 use crate::model::PullRequest;
 use crate::run::Run;
 use std::collections::BTreeMap;
@@ -84,13 +84,53 @@ pub fn attach_env(pr: &PullRequest, local: &LocalConfig) -> Vec<(String, String)
 
 /// Runs the attach hook: its last non-empty stdout line, or why it failed.
 pub fn run_attach(run: &dyn Run, cmd: &str, env: &[(String, String)]) -> Result<String, String> {
+    last_line(run, cmd, env, "attach done")
+}
+
+pub fn run_command(run: &dyn Run, cmd: &str, env: &[(String, String)]) -> Result<String, String> {
+    last_line(run, cmd, env, "done")
+}
+
+fn last_line(
+    run: &dyn Run,
+    cmd: &str,
+    env: &[(String, String)],
+    fallback: &str,
+) -> Result<String, String> {
     let out = run.run_env("sh", &["-c", cmd], None, env)?;
     Ok(out
         .lines()
         .map(str::trim)
         .rfind(|l| !l.is_empty())
-        .unwrap_or("attach done")
+        .unwrap_or(fallback)
         .to_string())
+}
+
+pub fn choices_env(choices: &[ChoiceConfig]) -> String {
+    choices
+        .iter()
+        .filter(|c| c.enabled)
+        .map(|c| {
+            format!(
+                "{}\t{}\t{}\n",
+                c.count,
+                c.name,
+                c.description.as_deref().unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
+pub fn command_env(
+    pr: &PullRequest,
+    local: &LocalConfig,
+    name: &str,
+    choices: &[ChoiceConfig],
+) -> Vec<(String, String)> {
+    let mut env = attach_env(pr, local);
+    env.push(("PRSTAT_COMMAND".into(), name.into()));
+    env.push(("PRSTAT_CHOICES".into(), choices_env(choices)));
+    env
 }
 
 /// Runs the status hook.
@@ -170,6 +210,57 @@ mod tests {
         assert_eq!(run_attach(&f, "go", &[]).unwrap(), "attach done");
         let f = Fake::default().err(&sh("go"), "nope");
         assert_eq!(run_attach(&f, "go", &[]).unwrap_err(), "nope");
+    }
+
+    fn choice(name: &str, count: u8, description: Option<&str>, enabled: bool) -> ChoiceConfig {
+        ChoiceConfig {
+            name: name.into(),
+            count,
+            description: description.map(Into::into),
+            enabled,
+        }
+    }
+
+    fn sample_choices() -> Vec<ChoiceConfig> {
+        vec![
+            choice("code", 2, Some("d"), true),
+            choice("perf", 1, None, false),
+            choice("test", 1, None, true),
+        ]
+    }
+
+    #[test]
+    fn choices_env_lines() {
+        assert_eq!(choices_env(&sample_choices()), "2\tcode\td\n1\ttest\t\n");
+    }
+
+    #[test]
+    fn choices_env_empty_when_all_off() {
+        let off = vec![choice("code", 2, Some("d"), false)];
+        assert_eq!(choices_env(&off), "");
+    }
+
+    #[test]
+    fn command_env_extends_attach() {
+        let choices = sample_choices();
+        let base = attach_env(&pr(), &local());
+        let env = command_env(&pr(), &local(), "Loop", &choices);
+        assert_eq!(env[..base.len()], base[..]);
+        assert_eq!(
+            env[base.len()..],
+            [
+                ("PRSTAT_COMMAND".to_string(), "Loop".to_string()),
+                ("PRSTAT_CHOICES".to_string(), choices_env(&choices)),
+            ]
+        );
+    }
+
+    #[test]
+    fn run_command_reports_last_line() {
+        let f = Fake::default().ok(&sh("go"), "a\nb\n\n");
+        assert_eq!(run_command(&f, "go", &[]).unwrap(), "b");
+        let f = Fake::default().ok(&sh("go"), "");
+        assert_eq!(run_command(&f, "go", &[]).unwrap(), "done");
     }
 
     #[test]
