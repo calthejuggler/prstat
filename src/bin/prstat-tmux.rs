@@ -9,7 +9,7 @@
 use clap::{Parser, Subcommand};
 use prstat::run::{Run, System};
 use prstat::tmux::scan::scan;
-use prstat::tmux::send::{parse_choices, render, send};
+use prstat::tmux::send::{parse_choices, render, scratch_path, send};
 use prstat::tmux::template::{KEYS, check};
 use prstat::tmux::{Settings, Target, attach, in_popup, repos_from_env, status_lines};
 use std::io::Write;
@@ -132,8 +132,7 @@ fn run(command: Command, sys: &dyn Run) -> Result<(), String> {
             let repos = repos_from_env(&var("PRSTAT_REPOS"));
             let choices = parse_choices(&var("PRSTAT_CHOICES"));
             let text = render(&template, &target, &var("PRSTAT_URL"), &choices);
-            let scratch =
-                std::env::temp_dir().join(format!("prstat-send-{}.txt", std::process::id()));
+            let scratch = scratch_path(std::env::var("XDG_RUNTIME_DIR").ok());
             let message = send(sys, &target, &repos, &text, !no_submit, &scratch)?;
             writeln!(out, "{message}").map_err(|e| e.to_string())?;
         }

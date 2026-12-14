@@ -2,8 +2,10 @@ use super::Target;
 use super::scan::{Presence, scan};
 use crate::run::Run;
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Choice {
@@ -68,11 +70,42 @@ pub fn render(template: &str, target: &Target, url: &str, choices: &[Choice]) ->
     out
 }
 
-pub const SHELLS: &[&str] = &["sh", "bash", "zsh", "fish", "dash", "nu"];
+pub const SHELLS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "dash",
+    "nu",
+    "ksh",
+    "mksh",
+    "tcsh",
+    "csh",
+    "elvish",
+    "xonsh",
+    "pwsh",
+    "ion",
+    "ssh",
+    "mosh-client",
+];
 
 pub const SUBMIT_DELAY: Duration = Duration::from_millis(300);
 
-const BUFFER: &str = "prstat-send";
+fn buffer() -> String {
+    format!("prstat-send-{}", std::process::id())
+}
+
+pub fn scratch_path(runtime_dir: Option<String>) -> PathBuf {
+    let dir = runtime_dir
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    dir.join(format!("prstat-send-{}-{nanos}.txt", std::process::id()))
+}
 
 pub fn pick_pane(panes: &str, preferred: &str) -> Result<String, String> {
     let panes: Vec<(&str, &str)> = panes.lines().filter_map(|l| l.split_once('\t')).collect();
@@ -129,12 +162,15 @@ pub fn send(
         None,
     )?;
     let pane = pick_pane(&panes, &preferred)?;
-    let loaded = load(run, text, scratch);
+    let buffer = buffer();
+    write_scratch(scratch, text)?;
+    let path = scratch.display().to_string();
+    let loaded = run.run("tmux", &["load-buffer", "-b", &buffer, &path], None);
     let _ = std::fs::remove_file(scratch);
     loaded?;
     run.run(
         "tmux",
-        &["paste-buffer", "-p", "-d", "-b", BUFFER, "-t", &pane],
+        &["paste-buffer", "-p", "-d", "-b", &buffer, "-t", &pane],
         None,
     )?;
     if submit {
@@ -144,11 +180,19 @@ pub fn send(
     Ok(format!("sent to {session}"))
 }
 
-fn load(run: &dyn Run, text: &str, scratch: &Path) -> Result<(), String> {
-    std::fs::write(scratch, text).map_err(|e| format!("can't write {}: {e}", scratch.display()))?;
-    let path = scratch.display().to_string();
-    run.run("tmux", &["load-buffer", "-b", BUFFER, &path], None)?;
-    Ok(())
+fn write_scratch(scratch: &Path, text: &str) -> Result<(), String> {
+    let fail = |e: std::io::Error| format!("can't write {}: {e}", scratch.display());
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(scratch)
+        .map_err(fail)?;
+    let written = file.write_all(text.as_bytes()).map_err(fail);
+    if written.is_err() {
+        let _ = std::fs::remove_file(scratch);
+    }
+    written
 }
 
 #[cfg(test)]
@@ -234,6 +278,15 @@ mod tests {
     }
 
     #[test]
+    fn refuses_ssh_and_other_programs_that_run_enter() {
+        assert_eq!(
+            pick_pane("%1\tssh\n%2\tmosh-client\n%3\tpwsh\n", "%1"),
+            Err("only shell panes in this session; not sending".into())
+        );
+        assert_eq!(pick_pane("%1\tssh\n%2\tvim\n", "%1"), Ok("%2".into()));
+    }
+
+    #[test]
     fn refuses_ambiguous() {
         assert_eq!(
             pick_pane("%1\tzsh\n%2\tclaude\n%3\tvim\n", "%1"),
@@ -269,12 +322,13 @@ mod tests {
 
     fn with_delivery(f: Fake, scratch: &Path) -> Fake {
         let path = scratch.display().to_string();
-        let load = Fake::key("tmux", &["load-buffer", "-b", "prstat-send", &path], None);
+        let buffer = format!("prstat-send-{}", std::process::id());
+        let load = Fake::key("tmux", &["load-buffer", "-b", &buffer, &path], None);
         f.ok(&load, "")
             .ok(
                 &Fake::key(
                     "tmux",
-                    &["paste-buffer", "-p", "-d", "-b", "prstat-send", "-t", "%1"],
+                    &["paste-buffer", "-p", "-d", "-b", &buffer, "-t", "%1"],
                     None,
                 ),
                 "",
@@ -311,6 +365,52 @@ mod tests {
         assert!(calls.last().unwrap().contains("paste-buffer"));
         assert!(!calls.iter().any(|c| c.contains("send-keys")));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn send_refuses_existing_scratch() {
+        let path = scratch("exists");
+        std::fs::write(&path, "mine").unwrap();
+        let f = with_delivery(live_fake(), &path);
+        let out = send(&f, &target(), &BTreeMap::new(), "hello", true, &path);
+        let kept = std::fs::read_to_string(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(out.is_err());
+        assert_eq!(kept.unwrap(), "mine");
+        assert!(!f.calls().iter().any(|c| c.contains("-buffer")));
+    }
+
+    #[test]
+    fn scratch_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = scratch("private");
+        write_scratch(&path, "hello").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        let text = std::fs::read_to_string(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(text.unwrap(), "hello");
+    }
+
+    #[test]
+    fn scratch_path_prefers_runtime_dir() {
+        let p = scratch_path(Some("/run/user/1".into()));
+        assert_eq!(p.parent(), Some(Path::new("/run/user/1")));
+        let name = p.file_name().unwrap().to_str().unwrap();
+        let prefix = format!("prstat-send-{}-", std::process::id());
+        assert!(
+            name.starts_with(&prefix) && name.ends_with(".txt"),
+            "{name}"
+        );
+        assert_ne!(name, format!("{prefix}.txt"));
+        assert_eq!(
+            scratch_path(Some(String::new())).parent(),
+            Some(std::env::temp_dir().as_path())
+        );
+        assert_eq!(
+            scratch_path(None).parent(),
+            Some(std::env::temp_dir().as_path())
+        );
     }
 
     #[test]

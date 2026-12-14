@@ -126,9 +126,10 @@ Which pane it types into:
 - It finds the PR's pane the same way `attach` does. With no pane in a
   checkout of the branch it fails with `no tmux pane for owner/name#7; press
   a first`: it never starts a session. It doesn't send to PRs from forks.
-- It never types into a shell (`sh`, `bash`, `zsh`, `fish`, `dash`, `nu`), so
-  Enter can't run the text as shell commands. If that pane is a shell, it uses
-  the one other pane in the session that isn't. It fails if every pane is a
+- It never types into a shell or a remote login (`sh`, `bash`, `zsh`, `fish`,
+  `dash`, `nu`, `ksh`, `mksh`, `tcsh`, `csh`, `elvish`, `xonsh`, `pwsh`, `ion`,
+  `ssh`, `mosh-client`), so Enter can't run the text as commands. If that pane
+  is one of these, it uses the one other pane in the session that isn't. It fails if every pane is a
   shell, or if more than one isn't and it can't tell which you mean; focus the
   pane to send to and try again.
 
