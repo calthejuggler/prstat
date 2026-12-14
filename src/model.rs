@@ -158,6 +158,7 @@ pub mod testutil {
             local: crate::config::LocalConfig::default(),
             hooks: crate::config::HooksConfig::default(),
             title_scroll: crate::config::TitleScroll::default(),
+            token: None,
             warnings: Vec::new(),
         }
     }

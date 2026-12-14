@@ -44,6 +44,7 @@ pub struct Config {
     pub hooks: HooksConfig,
     /// How the selected card shows a title too long to fit.
     pub title_scroll: TitleScroll,
+    pub token: Option<TokenSource>,
     /// Things in the file that still work but should change.
     pub warnings: Vec<String>,
 }
@@ -59,6 +60,12 @@ pub enum TitleScroll {
     Wrap,
     /// Cut it off with `…`.
     Off,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenSource {
+    File(PathBuf),
+    Command(String),
 }
 
 /// `[hooks]`: commands run with `sh -c` for a PR.
@@ -97,6 +104,7 @@ impl Default for Config {
             local: LocalConfig::default(),
             hooks: HooksConfig::default(),
             title_scroll: TitleScroll::default(),
+            token: None,
             warnings: Vec::new(),
         }
     }
@@ -140,6 +148,8 @@ struct RawConfig {
     local: Option<RawLocal>,
     hooks: Option<RawHooks>,
     title_scroll: Option<TitleScroll>,
+    token_file: Option<String>,
+    token_command: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -162,6 +172,24 @@ fn parse_hooks(raw: Option<RawHooks>) -> Result<HooksConfig, String> {
         attach: raw.attach,
         status: raw.status,
     })
+}
+
+fn parse_token(
+    file: Option<String>,
+    command: Option<String>,
+    home: Option<&str>,
+) -> Result<Option<TokenSource>, String> {
+    for (key, value) in [("token_file", &file), ("token_command", &command)] {
+        if value.as_ref().is_some_and(|v| v.trim().is_empty()) {
+            return Err(format!("`{key}` is empty"));
+        }
+    }
+    match (file, command) {
+        (Some(_), Some(_)) => Err("set only one of `token_file` and `token_command`".into()),
+        (Some(f), None) => Ok(Some(TokenSource::File(expand_home(&f, home)))),
+        (None, Some(c)) => Ok(Some(TokenSource::Command(c))),
+        (None, None) => Ok(None),
+    }
 }
 
 #[derive(Deserialize)]
@@ -343,6 +371,7 @@ impl Config {
         }
         let (local, warnings) = parse_local(raw.local, home)?;
         let hooks = parse_hooks(raw.hooks)?;
+        let token = parse_token(raw.token_file, raw.token_command, home)?;
         let bot = raw.bot.map(|b| BotConfig {
             name: b.name.unwrap_or_else(|| b.login.clone()),
             login: b.login,
@@ -363,6 +392,7 @@ impl Config {
             local,
             hooks,
             title_scroll: raw.title_scroll.unwrap_or_default(),
+            token,
             warnings,
         })
     }
@@ -732,5 +762,40 @@ ignore = ["coderabbitai"]
         for want in ["restart", "wrap", "off"] {
             assert!(e.contains(want), "{e}");
         }
+    }
+
+    #[test]
+    fn token_defaults_to_none() {
+        assert_eq!(Config::from_toml("").unwrap().token, None);
+        assert_eq!(Config::default().token, None);
+    }
+
+    #[test]
+    fn token_file_expands_home() {
+        let c = Config::from_toml_with_home("token_file = \"~/secrets/gh\"", Some("/h")).unwrap();
+        assert_eq!(c.token, Some(TokenSource::File("/h/secrets/gh".into())));
+    }
+
+    #[test]
+    fn token_command_is_kept_as_written() {
+        let c = Config::from_toml("token_command = \"pass show github/prstat\"").unwrap();
+        assert_eq!(
+            c.token,
+            Some(TokenSource::Command("pass show github/prstat".into()))
+        );
+    }
+
+    #[test]
+    fn token_keys_must_not_be_empty() {
+        for key in ["token_file", "token_command"] {
+            let e = Config::from_toml(&format!("{key} = \" \"")).unwrap_err();
+            assert_eq!(e, format!("`{key}` is empty"));
+        }
+    }
+
+    #[test]
+    fn token_file_and_command_are_exclusive() {
+        let e = Config::from_toml("token_file = \"/t\"\ntoken_command = \"cat /t\"").unwrap_err();
+        assert_eq!(e, "set only one of `token_file` and `token_command`");
     }
 }

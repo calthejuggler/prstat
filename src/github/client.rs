@@ -1,7 +1,10 @@
 //! The GraphQL transport and token lookup.
 
+use crate::config::TokenSource;
+use crate::run::{Run, System};
 use chrono::{DateTime, Local, TimeDelta, Utc};
 use serde_json::{Value, json};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,6 +39,8 @@ fn fix_text(from: &Option<String>) -> String {
         None => String::new(),
         // `gh auth token ...` -> try `gh auth login ...`, keeping any --hostname.
         Some(f) if f.starts_with('`') => format!("; try {}", f.replace("auth token", "auth login")),
+        Some(f) if f.starts_with("token_file ") => "; put a valid token in it".into(),
+        Some("token_command") => "; make it print a valid token".into(),
         Some(_) => "; unset it to use `gh auth token` instead".into(),
     }
 }
@@ -152,7 +157,61 @@ fn enterprise_source(host: &str, mut token: Token) -> Token {
     token
 }
 
-pub fn resolve_token(api_url: &str) -> Result<Token, GithubError> {
+pub fn configured_token(source: &TokenSource, run: &dyn Run) -> Result<Token, GithubError> {
+    match source {
+        TokenSource::File(path) => {
+            let name = format!("token_file {}", path.display());
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| GithubError::NoToken(format!("could not read {name}: {e}")))?;
+            let value = text.trim();
+            if value.is_empty() {
+                return Err(GithubError::NoToken(format!("{name} is empty")));
+            }
+            Ok(Token {
+                value: value.into(),
+                source: name,
+            })
+        }
+        TokenSource::Command(command) => {
+            let out = run
+                .run("sh", &["-c", command], None)
+                .map_err(|e| GithubError::NoToken(format!("token_command failed: {e}")))?;
+            let value = out.trim();
+            if value.is_empty() {
+                return Err(GithubError::NoToken("token_command printed nothing".into()));
+            }
+            Ok(Token {
+                value: value.into(),
+                source: "token_command".into(),
+            })
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn token_file_warning(path: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path).ok()?.permissions().mode();
+    (mode & 0o077 != 0).then(|| {
+        format!(
+            "token_file {} can be read by other users; run `chmod 600` on it",
+            path.display()
+        )
+    })
+}
+
+#[cfg(not(unix))]
+pub fn token_file_warning(_path: &Path) -> Option<String> {
+    None
+}
+
+pub fn resolve_token(
+    api_url: &str,
+    configured: Option<&TokenSource>,
+) -> Result<Token, GithubError> {
+    if let Some(source) = configured {
+        return configured_token(source, &System::default());
+    }
     let host = token_host(api_url);
     let (vars, args) = token_sources(host.as_deref());
     let token = token_from(
@@ -340,6 +399,8 @@ pub fn data_from_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DEFAULT_API_URL;
+    use crate::run::Fake;
 
     fn data_from_body(
         status: u16,
@@ -417,6 +478,127 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "GitHub rejected the token from `gh auth token` (HTTP 401); try `gh auth login`"
+        );
+    }
+
+    fn token_file(name: &str, contents: &str, mode: u32) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("prstat-token-{name}-{}", std::process::id()));
+        std::fs::write(&path, contents).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(mode))
+            .unwrap();
+        path
+    }
+
+    fn no_token_text(r: Result<Token, GithubError>) -> String {
+        match r {
+            Err(GithubError::NoToken(t)) => t,
+            other => panic!("expected NoToken, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn token_file_is_read_and_trimmed() {
+        let path = token_file("read", "ghp_file\n", 0o600);
+        let t = configured_token(&TokenSource::File(path.clone()), &Fake::default()).unwrap();
+        assert_eq!(t.value, "ghp_file");
+        assert_eq!(t.source, format!("token_file {}", path.display()));
+    }
+
+    #[test]
+    fn missing_token_file_says_which() {
+        let path = std::path::PathBuf::from("/nonexistent/prstat-token");
+        let text = no_token_text(configured_token(&TokenSource::File(path), &Fake::default()));
+        assert!(
+            text.starts_with("could not read token_file /nonexistent/prstat-token: "),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn empty_token_file_is_an_error() {
+        let path = token_file("empty", " \n", 0o600);
+        let text = no_token_text(configured_token(
+            &TokenSource::File(path.clone()),
+            &Fake::default(),
+        ));
+        assert_eq!(text, format!("token_file {} is empty", path.display()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_file_readable_by_others_warns() {
+        let open = token_file("open", "t", 0o644);
+        let warning = token_file_warning(&open).unwrap();
+        assert_eq!(
+            warning,
+            format!(
+                "token_file {} can be read by other users; run `chmod 600` on it",
+                open.display()
+            )
+        );
+        assert_eq!(token_file_warning(&token_file("private", "t", 0o600)), None);
+        assert_eq!(
+            token_file_warning(&token_file("readonly", "t", 0o400)),
+            None
+        );
+    }
+
+    #[test]
+    fn token_command_runs_in_sh() {
+        let key = Fake::key("sh", &["-c", "pass show github/prstat"], None);
+        let run = Fake::default().ok(&key, "ghp_cmd\n");
+        let t = configured_token(
+            &TokenSource::Command("pass show github/prstat".into()),
+            &run,
+        )
+        .unwrap();
+        assert_eq!(t.value, "ghp_cmd");
+        assert_eq!(t.source, "token_command");
+        assert_eq!(run.calls(), vec![key]);
+    }
+
+    #[test]
+    fn failing_token_command_says_why() {
+        let key = Fake::key("sh", &["-c", "false"], None);
+        let run = Fake::default().err(&key, "no such secret");
+        let text = no_token_text(configured_token(
+            &TokenSource::Command("false".into()),
+            &run,
+        ));
+        assert_eq!(text, "token_command failed: no such secret");
+    }
+
+    #[test]
+    fn silent_token_command_is_an_error() {
+        let key = Fake::key("sh", &["-c", "true"], None);
+        let run = Fake::default().ok(&key, "\n");
+        let text = no_token_text(configured_token(&TokenSource::Command("true".into()), &run));
+        assert_eq!(text, "token_command printed nothing");
+    }
+
+    #[test]
+    fn configured_token_wins_over_env_and_gh() {
+        let path = token_file("wins", "from_file", 0o600);
+        let t = resolve_token(DEFAULT_API_URL, Some(&TokenSource::File(path))).unwrap();
+        assert_eq!(t.value, "from_file");
+    }
+
+    #[test]
+    fn rejected_configured_token_says_what_to_do() {
+        let e = GithubError::Unauthorized {
+            from: Some("token_file /run/secrets/gh".into()),
+        };
+        assert_eq!(
+            e.to_string(),
+            "GitHub rejected the token from token_file /run/secrets/gh (HTTP 401); put a valid token in it"
+        );
+        let e = GithubError::Unauthorized {
+            from: Some("token_command".into()),
+        };
+        assert_eq!(
+            e.to_string(),
+            "GitHub rejected the token from token_command (HTTP 401); make it print a valid token"
         );
     }
 

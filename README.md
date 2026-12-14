@@ -63,6 +63,10 @@ and in your Home Manager configuration:
 [Configuration](#configuration) works there. Leave `settings` empty and no file
 is written.
 
+The file lands in the Nix store, which every user can read, so point
+`token_file` at a secret rather than putting a token in `settings`, for
+example `settings.token_file = config.sops.secrets.github-token.path;`.
+
 CI pushes every commit on `main` to the `calthejuggler` Cachix cache. Run
 `cachix use calthejuggler` (or add `https://calthejuggler.cachix.org` and its key
 to `nix.settings`) to download prstat instead of building it. The download only
@@ -119,6 +123,11 @@ title_scroll = "restart"
 # Optional. For GitHub Enterprise; must be https. Default https://api.github.com/graphql
 # api_url = "https://github.example.com/api/graphql"
 
+# Optional: where the GitHub token comes from (see "GitHub token" below).
+# Set at most one.
+# token_file = "~/.config/prstat/token"
+# token_command = "pass show github/prstat"
+
 # Optional: a bot reviewer that reviews before humans do.
 [bot]
 login = "my-review-bot"           # its GitHub login (a user account, not an App)
@@ -163,14 +172,21 @@ Unknown keys are an error, so typos are caught.
 
 The token is never stored in the config. prstat uses the first of:
 
-1. `$GH_TOKEN`
-2. `$GITHUB_TOKEN`
-3. the output of `gh auth token`, if the GitHub CLI is installed and logged in
+1. `token_file` or `token_command`, if the config sets one
+2. `$GH_TOKEN`
+3. `$GITHUB_TOKEN`
+4. the output of `gh auth token`, if the GitHub CLI is installed and logged in
 
-A 401 error says which of these the token came from. For GitHub Enterprise
-the order is `$GH_ENTERPRISE_TOKEN`, `$GITHUB_ENTERPRISE_TOKEN`, then
-`gh auth token --hostname <host>`, so a github.com token is never sent
-elsewhere.
+`token_file` is a file holding only the token, such as a secret from
+sops-nix or agenix; `~` is expanded. prstat warns when other users can read
+it. `token_command` runs with `sh -c` and its output is the token, so a
+password manager can supply it. Either one is used for `api_url` whatever
+its host, and if it fails prstat stops rather than trying the others.
+
+A 401 error says which of these the token came from. Without a configured
+source, for GitHub Enterprise the order is `$GH_ENTERPRISE_TOKEN`,
+`$GITHUB_ENTERPRISE_TOKEN`, then `gh auth token --hostname <host>`, so a
+github.com token is never sent elsewhere.
 
 PRs in an organization whose SSO your token isn't authorized for can't be
 read. The status line says how many were hidden.

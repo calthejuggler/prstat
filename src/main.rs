@@ -2,8 +2,8 @@ use clap::{Parser, Subcommand};
 use color_eyre::Result;
 use color_eyre::eyre::WrapErr;
 use prstat::cache;
-use prstat::config::Config;
-use prstat::github::{Client, Fetcher, resolve_token};
+use prstat::config::{Config, TokenSource};
+use prstat::github::{Client, Fetcher, resolve_token, token_file_warning};
 use prstat::list;
 use std::path::PathBuf;
 
@@ -40,7 +40,15 @@ fn main() -> Result<()> {
     for w in &cfg.warnings {
         eprintln!("prstat: {w}");
     }
-    let client = Client::new(&cfg.api_url, resolve_token(&cfg.api_url)?);
+    if let Some(TokenSource::File(path)) = &cfg.token
+        && let Some(w) = token_file_warning(path)
+    {
+        eprintln!("prstat: {w}");
+    }
+    let client = Client::new(
+        &cfg.api_url,
+        resolve_token(&cfg.api_url, cfg.token.as_ref())?,
+    );
     match cli.command {
         Some(Command::List { json }) => {
             // The cache only sizes the request here; the output is always fresh.
