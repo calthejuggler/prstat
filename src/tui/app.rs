@@ -1,7 +1,7 @@
 //! Board state and key handling. Pure: no terminal, no network.
 
 use crate::classify::Column;
-use crate::config::{Config, TitleScroll};
+use crate::config::{ChoiceConfig, CommandConfig, Config, TitleScroll};
 use crate::hooks::{Marker, Markers};
 use crate::list::{Card, visible_columns};
 use crate::model::PullRequest;
@@ -18,6 +18,12 @@ pub enum Mode {
     /// pressed, so a refresh meanwhile can't change which PR is acted on.
     ConfirmReady(Box<PullRequest>),
     Help,
+    Pick {
+        cmd: usize,
+        pr: Box<PullRequest>,
+        choices: Vec<ChoiceConfig>,
+        row: usize,
+    },
 }
 
 /// What the event loop should do after a key press.
@@ -31,6 +37,11 @@ pub enum Action {
     MakeReady(Box<PullRequest>),
     /// Run the attach hook for this PR.
     Attach(Box<PullRequest>),
+    RunCommand {
+        cmd: usize,
+        pr: Box<PullRequest>,
+        choices: Vec<ChoiceConfig>,
+    },
 }
 
 pub struct App {
@@ -65,6 +76,8 @@ pub struct App {
     pub starting: BTreeSet<String>,
     /// Card markers from the status hook.
     pub markers: Markers,
+    pub commands: Vec<CommandConfig>,
+    pub running: BTreeSet<(usize, String)>,
     /// How the selected card shows a title too long to fit.
     pub title_scroll: TitleScroll,
     /// How long the selected card has been selected, for scrolling its title.
@@ -97,6 +110,8 @@ impl App {
             paused_until: None,
             starting: BTreeSet::new(),
             markers: Markers::default(),
+            commands: cfg.commands.clone(),
+            running: BTreeSet::new(),
             title_scroll: cfg.title_scroll,
             scroll_elapsed: Duration::ZERO,
             selection: None,
@@ -196,6 +211,12 @@ impl App {
                 Action::MakeReady(pr)
             }
             Mode::ConfirmReady(_) => Action::None,
+            Mode::Pick {
+                cmd,
+                pr,
+                choices,
+                row,
+            } => self.pick_key(key, cmd, pr, choices, row),
             Mode::Normal => {
                 self.message = None;
                 self.action_error = None;
@@ -256,8 +277,74 @@ impl App {
             }
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('q') => return Action::Quit,
+            KeyCode::Char(c) => return self.command_key(c),
             _ => {}
         }
+        Action::None
+    }
+
+    fn command_key(&mut self, c: char) -> Action {
+        let Some(cmd) = self.commands.iter().position(|k| k.key == c) else {
+            return Action::None;
+        };
+        let Some(card) = self.selected() else {
+            return Action::None;
+        };
+        if self.running.contains(&(cmd, card.pr.id.clone())) {
+            return Action::None;
+        }
+        let pr = Box::new(card.pr.clone());
+        let choices = self.commands[cmd].choices.clone();
+        if choices.is_empty() {
+            return Action::RunCommand { cmd, pr, choices };
+        }
+        self.mode = Mode::Pick {
+            cmd,
+            pr,
+            choices,
+            row: 0,
+        };
+        Action::None
+    }
+
+    fn pick_key(
+        &mut self,
+        key: KeyEvent,
+        cmd: usize,
+        pr: Box<PullRequest>,
+        mut choices: Vec<ChoiceConfig>,
+        mut row: usize,
+    ) -> Action {
+        match key.code {
+            KeyCode::Enter => return Action::RunCommand { cmd, pr, choices },
+            KeyCode::Esc | KeyCode::Char('q') => return Action::None,
+            KeyCode::Char('j') | KeyCode::Down => {
+                row = (row + 1).min(choices.len().saturating_sub(1));
+            }
+            KeyCode::Char('k') | KeyCode::Up => row = row.saturating_sub(1),
+            KeyCode::Char(' ') => {
+                if let Some(c) = choices.get_mut(row) {
+                    c.enabled = !c.enabled;
+                }
+            }
+            KeyCode::Char('+' | 'l') | KeyCode::Right => {
+                if let Some(c) = choices.get_mut(row) {
+                    c.count = c.count.saturating_add(1).min(99);
+                }
+            }
+            KeyCode::Char('-' | 'h') | KeyCode::Left => {
+                if let Some(c) = choices.get_mut(row) {
+                    c.count = c.count.saturating_sub(1).max(1);
+                }
+            }
+            _ => {}
+        }
+        self.mode = Mode::Pick {
+            cmd,
+            pr,
+            choices,
+            row,
+        };
         Action::None
     }
 
@@ -340,6 +427,11 @@ impl App {
     /// The attach hook for `pr_id` finished.
     pub fn on_started(&mut self, pr_id: &str, result: Result<String, String>) {
         self.starting.remove(pr_id);
+        self.on_action_done(result);
+    }
+
+    pub fn on_command_done(&mut self, cmd: usize, pr_id: &str, result: Result<String, String>) {
+        self.running.remove(&(cmd, pr_id.to_string()));
         self.on_action_done(result);
     }
 
@@ -963,5 +1055,164 @@ mod tests {
         app.tick(t0);
         app.tick(t0 + secs(5));
         assert_eq!(app.scroll_elapsed, secs(0));
+    }
+
+    fn choice(name: &str, count: u8, enabled: bool) -> crate::config::ChoiceConfig {
+        crate::config::ChoiceConfig {
+            name: name.into(),
+            count,
+            description: None,
+            enabled,
+        }
+    }
+
+    fn with_commands(mut app: App) -> App {
+        app.commands = vec![
+            crate::config::CommandConfig {
+                key: 'v',
+                name: "Loop".into(),
+                run: "true".into(),
+                choices: vec![choice("code", 2, true), choice("perf", 1, false)],
+            },
+            crate::config::CommandConfig {
+                key: 'e',
+                name: "Edit".into(),
+                run: "true".into(),
+                choices: Vec::new(),
+            },
+        ];
+        app
+    }
+
+    #[test]
+    fn command_without_choices_runs_at_once() {
+        let mut app = with_commands(loaded());
+        assert!(matches!(
+            app.on_key(key('e')),
+            Action::RunCommand { cmd: 1, pr, choices } if pr.number == 1 && choices.is_empty()
+        ));
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn command_with_choices_opens_picker() {
+        let mut app = with_commands(loaded());
+        assert_eq!(app.on_key(key('v')), Action::None);
+        let expected = app.commands[0].choices.clone();
+        assert!(matches!(
+            &app.mode,
+            Mode::Pick { cmd: 0, row: 0, pr, choices } if pr.number == 1 && *choices == expected
+        ));
+    }
+
+    fn pick_choices(app: &App) -> Vec<crate::config::ChoiceConfig> {
+        match &app.mode {
+            Mode::Pick { choices, .. } => choices.clone(),
+            m => panic!("not picking: {m:?}"),
+        }
+    }
+
+    fn pick_row(app: &App) -> usize {
+        match &app.mode {
+            Mode::Pick { row, .. } => *row,
+            m => panic!("not picking: {m:?}"),
+        }
+    }
+
+    #[test]
+    fn picker_keys() {
+        let mut app = with_commands(loaded());
+        app.on_key(key('v'));
+        for c in ['+', '+', 'j', ' ', '-'] {
+            assert_eq!(app.on_key(key(c)), Action::None);
+        }
+        assert!(matches!(
+            app.on_key(code(KeyCode::Enter)),
+            Action::RunCommand { cmd: 0, pr, choices }
+                if pr.number == 1
+                    && choices == vec![choice("code", 4, true), choice("perf", 1, true)]
+        ));
+        assert_eq!(app.mode, Mode::Normal);
+
+        app.on_key(key('v'));
+        app.on_key(key('k'));
+        assert_eq!(pick_row(&app), 0);
+        app.on_key(code(KeyCode::Down));
+        app.on_key(key('j'));
+        assert_eq!(pick_row(&app), 1);
+        app.on_key(code(KeyCode::Up));
+        assert_eq!(pick_row(&app), 0);
+        app.on_key(key('j'));
+        app.on_key(key('-'));
+        app.on_key(key('h'));
+        app.on_key(code(KeyCode::Left));
+        assert_eq!(pick_choices(&app)[1].count, 1);
+        for _ in 0..120 {
+            app.on_key(key('+'));
+        }
+        assert_eq!(pick_choices(&app)[1].count, 99);
+        app.on_key(key('l'));
+        app.on_key(code(KeyCode::Right));
+        assert_eq!(pick_choices(&app)[1].count, 99);
+        app.on_key(key('x'));
+        assert!(matches!(app.mode, Mode::Pick { .. }));
+    }
+
+    #[test]
+    fn picker_cancel() {
+        let mut app = with_commands(loaded());
+        for k in [code(KeyCode::Esc), key('q')] {
+            app.on_key(key('v'));
+            assert_eq!(app.on_key(k), Action::None);
+            assert_eq!(app.mode, Mode::Normal);
+        }
+    }
+
+    #[test]
+    fn picker_reopens_from_config() {
+        let mut app = with_commands(loaded());
+        app.on_key(key('v'));
+        app.on_key(key('+'));
+        app.on_key(code(KeyCode::Esc));
+        app.on_key(key('v'));
+        assert_eq!(pick_choices(&app), app.commands[0].choices);
+    }
+
+    #[test]
+    fn picker_keeps_its_pr_across_reload() {
+        let mut app = with_commands(loaded());
+        app.on_key(key('v'));
+        app.on_loaded(
+            Ok(vec![
+                card(2, "Two", Column::Lfr, vec![]),
+                card(3, "Three", Column::SelfReview, vec![]),
+            ]),
+            now(),
+        );
+        assert!(matches!(
+            app.on_key(code(KeyCode::Enter)),
+            Action::RunCommand { pr, .. } if pr.number == 1
+        ));
+    }
+
+    #[test]
+    fn command_ignored_while_running() {
+        let mut app = with_commands(loaded());
+        let id = app.selected().unwrap().pr.id.clone();
+        app.running.insert((1, id.clone()));
+        assert_eq!(app.on_key(key('e')), Action::None);
+        app.on_command_done(1, &id, Ok("x".into()));
+        assert!(app.running.is_empty());
+        assert_eq!(app.message.as_deref(), Some("x"));
+        assert!(matches!(app.on_key(key('e')), Action::RunCommand { .. }));
+    }
+
+    #[test]
+    fn command_keys_need_a_card() {
+        let mut app = with_commands(App::new(&cfg()));
+        for c in ['v', 'e'] {
+            assert_eq!(app.on_key(key(c)), Action::None);
+            assert_eq!(app.mode, Mode::Normal);
+        }
     }
 }

@@ -448,6 +448,7 @@ fn event_loop(
                     Action::Refresh => request = Some(Request::Refresh),
                     Action::MakeReady(pr) => request = Some(Request::MakeReady(pr)),
                     Action::Attach(pr) => attach(app, pr, sessions),
+                    Action::RunCommand { .. } => {}
                 },
                 TermEvent::FocusGained => sched.focus(true),
                 TermEvent::FocusLost => sched.focus(false),

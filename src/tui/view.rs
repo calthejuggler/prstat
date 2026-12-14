@@ -1,6 +1,6 @@
 //! Drawing the board.
 
-use crate::config::TitleScroll;
+use crate::config::{ChoiceConfig, TitleScroll};
 use crate::hooks::Marker;
 use crate::list::Card;
 use crate::model::PullRequest;
@@ -202,6 +202,12 @@ pub fn render(app: &App, frame: &mut Frame, now: DateTime<Utc>) -> Option<Durati
     match &app.mode {
         Mode::ConfirmReady(pr) => render_confirm(app, pr, frame, area),
         Mode::Help => render_help(app, frame, area),
+        Mode::Pick {
+            cmd,
+            pr,
+            choices,
+            row,
+        } => render_pick(app, *cmd, pr, choices, *row, frame, area),
         Mode::Normal => {}
     }
     wait
@@ -435,7 +441,7 @@ fn render_help(app: &App, frame: &mut Frame, area: Rect) {
         Some(bot) => format!("Mark ready and request {bot} (asks first)"),
         None => "Mark ready for review (asks first)".to_string(),
     };
-    let lines: Vec<Line> = HELP
+    let rows = HELP
         .iter()
         .map(|(k, d)| {
             let d = if *k == "r" {
@@ -443,6 +449,15 @@ fn render_help(app: &App, frame: &mut Frame, area: Rect) {
             } else {
                 (*d).to_string()
             };
+            ((*k).to_string(), d)
+        })
+        .chain(
+            app.commands
+                .iter()
+                .map(|c| (c.key.to_string(), c.name.clone())),
+        );
+    let lines: Vec<Line> = rows
+        .map(|(k, d)| {
             Line::from(vec![
                 Span::styled(
                     format!("{k:<12}"),
@@ -461,6 +476,62 @@ fn render_help(app: &App, frame: &mut Frame, area: Rect) {
             Block::bordered()
                 .title(" Keys ")
                 .style(Style::new().bg(SELECTED_BG).fg(TEXT_FG)),
+        ),
+        r,
+    );
+}
+
+fn render_pick(
+    app: &App,
+    cmd: usize,
+    pr: &PullRequest,
+    choices: &[ChoiceConfig],
+    row: usize,
+    frame: &mut Frame,
+    area: Rect,
+) {
+    let name = app.commands.get(cmd).map_or("", |c| c.name.as_str());
+    let title = format!(" {name} · {}#{} ", pr.repo, pr.number);
+    let mut lines: Vec<Line> = choices
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mark = if c.enabled { "x" } else { " " };
+            let text = format!(
+                "[{mark}] {:>2}  {}  {}",
+                c.count,
+                c.name,
+                c.description.as_deref().unwrap_or("")
+            );
+            let mut style = Style::new();
+            if !c.enabled {
+                style = style.fg(HINT_FG);
+            }
+            if i == row {
+                style = style.bg(SELECTED_BG).add_modifier(Modifier::BOLD);
+            }
+            Line::styled(text.trim_end().to_string(), style)
+        })
+        .collect();
+    lines.push(Line::styled(
+        "j/k move  space on/off  +/- count  enter run  esc cancel",
+        Style::new().fg(HINT_FG),
+    ));
+    let width = lines
+        .iter()
+        .map(Line::width)
+        .chain([title.chars().count()])
+        .max()
+        .unwrap_or(0)
+        + 2;
+    let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
+    let r = centered(area, u16::try_from(width).unwrap_or(u16::MAX), height);
+    frame.render_widget(Clear, r);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .title(title)
+                .style(Style::new().bg(BASE_BG).fg(TEXT_FG)),
         ),
         r,
     );
@@ -971,5 +1042,60 @@ mod tests {
         assert_eq!(age(now() - TimeDelta::hours(3), now()), "3h");
         assert_eq!(age(now() - TimeDelta::hours(50), now()), "2d");
         assert_eq!(age(now() + TimeDelta::minutes(5), now()), "<1m");
+    }
+
+    fn with_commands(mut app: App) -> App {
+        let choice = |name: &str, count, enabled| crate::config::ChoiceConfig {
+            name: name.into(),
+            count,
+            description: Some(format!("{name} pass")),
+            enabled,
+        };
+        app.commands = vec![crate::config::CommandConfig {
+            key: 'v',
+            name: "Loop".into(),
+            run: "true".into(),
+            choices: vec![choice("code", 2, true), choice("perf", 1, false)],
+        }];
+        app
+    }
+
+    #[test]
+    fn picker_renders_rows() {
+        let mut app = with_commands(sample());
+        app.on_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('v'),
+        ));
+        assert!(matches!(app.mode, Mode::Pick { .. }));
+        let s = draw(&app, 100, 20);
+        assert!(s.contains("Loop · o/r#1"), "{s}");
+        assert!(line_with(&s, "[x]  2  code").contains("code pass"), "{s}");
+        assert!(s.contains("[ ]  1  perf"), "{s}");
+        assert!(
+            s.contains("j/k move  space on/off  +/- count  enter run  esc cancel"),
+            "{s}"
+        );
+        let buf = buffer(&app, 100, 20);
+        assert_eq!(buf[find(&buf, "perf")].fg, theme::HINT_FG);
+        assert_ne!(buf[find(&buf, "code")].bg, buf[find(&buf, "perf")].bg);
+    }
+
+    #[test]
+    fn help_lists_commands() {
+        let mut app = with_commands(sample());
+        app.mode = Mode::Help;
+        let s = draw(&app, 140, 30);
+        assert!(line_with(&s, "Loop").contains('v'), "{s}");
+    }
+
+    #[test]
+    fn tiny_terminal_with_picker_does_not_panic() {
+        let mut app = with_commands(sample());
+        app.on_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('v'),
+        ));
+        for (w, h) in [(24, 6), (30, 8), (200, 7)] {
+            let _ = draw(&app, w, h);
+        }
     }
 }
