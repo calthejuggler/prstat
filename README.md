@@ -321,12 +321,13 @@ prstat won't start if:
   (`h j k l g G o y r R a ? q`) or another command's key.
 - `name` or `run` is empty.
 - A choice `name` is empty or repeated within its command.
+- A choice `name` or `description` has a tab or newline.
 - `count` is below 1 or above 99.
 
 A command with no choices runs at once. Otherwise its key opens a picker:
-`j` `k` or the arrows move, space switches a choice on or off, `+` `l` `→`
-raise its count and `-` `h` `←` lower it, Enter runs the command, and Esc or
-`q` cancels. Counts and on/off start from the config each time.
+`j` `k` or `↑` `↓` move, space switches a choice on or off keeping its count,
+`+` `l` `→` raise its count and `-` `h` `←` lower it, Enter runs the command,
+and Esc or `q` cancels. Counts and on/off start from the config each time.
 
 The command is run with `sh -c` and gets the same variables as the attach
 hook, plus:
