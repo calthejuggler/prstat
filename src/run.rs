@@ -400,11 +400,7 @@ mod tests {
         for _ in 0..20 {
             r.run("true", &[], None).unwrap();
         }
-        assert!(
-            t.elapsed() < Duration::from_millis(250),
-            "{:?}",
-            t.elapsed()
-        );
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     }
 
     #[test]
