@@ -11,6 +11,7 @@ let
   cfg = config.programs.prstat;
   toml = pkgs.formats.toml { };
   tmuxBin = "${cfg.package}/bin/prstat-tmux";
+  profileExe = "${config.home.profileDirectory}/bin/${baseNameOf (lib.getExe cfg.package)}";
 in
 {
   options.programs.prstat = {
@@ -93,7 +94,7 @@ in
           }
         ];
         programs.tmux.extraConfig = ''
-          bind ${lib.escapeShellArg cfg.tmux.popupKey} display-popup -E -w 90% -h 85% -d "#{pane_current_path}" ${lib.getExe cfg.package}
+          bind ${lib.escapeShellArg cfg.tmux.popupKey} display-popup -E -w 90% -h 85% -d "#{pane_current_path}" ${profileExe}
         '';
       })
     ]

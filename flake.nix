@@ -57,6 +57,10 @@
                 (import ./nix/hm-module.nix self)
                 {
                   options.home.packages = lib.mkOption { type = lib.types.listOf lib.types.package; };
+                  options.home.profileDirectory = lib.mkOption {
+                    type = lib.types.str;
+                    default = "/profile";
+                  };
                   options.xdg.configFile = lib.mkOption { type = lib.types.attrsOf lib.types.attrs; };
                   options.programs.tmux.extraConfig = lib.mkOption {
                     type = lib.types.lines;
@@ -126,6 +130,7 @@
             '';
           hm-tmux =
             assert lib.hasInfix "display-popup -E" hmTmux.config.programs.tmux.extraConfig;
+            assert lib.hasSuffix " /profile/bin/prstat\n" hmTmux.config.programs.tmux.extraConfig;
             assert hmOwnHook.config.programs.tmux.extraConfig == "";
             assert lib.hasInfix "bind ';' display-popup" hmOddKey.config.programs.tmux.extraConfig;
             assert failing hmTmux == [ ];
